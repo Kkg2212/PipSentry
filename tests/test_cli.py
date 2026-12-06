@@ -1,0 +1,271 @@
+"""The command line, run end to end against fake PyPI responses."""
+
+import hashlib
+import io
+import json
+import tarfile
+
+import pytest
+
+from pipsentry.cli import inspect_packages, main
+from pipsentry.pypi_client import PyPIClient, PyPIError
+from pipsentry.scoring import score_findings
+
+
+def finding(kind):
+    return {
+        "check": kind,
+        "reason": "example",
+        "file": None,
+        "line": None,
+        "snippet": None,
+    }
+
+
+def test_scan_requirements_json(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        "pipsentry.cli.inspect_packages",
+        lambda packages, client, **_: (
+            {
+                p: {
+                    "findings": [],
+                    "risk": {"score": 0, "severity": "low", "contributions": []},
+                }
+                for p in packages
+            },
+            [],
+        ),
+    )
+    path = tmp_path / "requirements.txt"
+    path.write_text("requests>=2\nPyYAML\n")
+    assert main(["scan", str(path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "packages": {
+            p: {
+                "findings": [],
+                "risk": {"score": 0, "severity": "low", "contributions": []},
+                "declared_at": f"{path.resolve()}:{line}",
+            }
+            for p, line in (("PyYAML", 2), ("requests", 1))
+        },
+        "warnings": [],
+        "source_checked": True,
+    }
+
+
+def test_scan_warns_on_unparseable_dependency(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(
+        "pipsentry.cli.inspect_packages", lambda packages, client, **_: ({}, [])
+    )
+    path = tmp_path / "requirements.txt"
+    path.write_text("not a valid requirement ???\n")
+    assert main(["scan", str(path)]) == 1
+    assert "could not parse" in capsys.readouterr().err
+
+
+def test_json_declared_at_is_relative_inside_working_directory(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(
+        "pipsentry.cli.inspect_packages",
+        lambda packages, client, **_: (
+            {p: {"findings": [], "risk": {"severity": "low"}} for p in packages},
+            [],
+        ),
+    )
+    (tmp_path / "requirements.txt").write_text("six\n")
+    monkeypatch.chdir(tmp_path)
+    assert main(["scan", "requirements.txt", "--json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["packages"]["six"]["declared_at"] == "requirements.txt:1"
+
+
+@pytest.mark.parametrize("command", ["requirements", "pyproject", "source", "check"])
+@pytest.mark.parametrize("mode", [[], ["--json"], ["--sarif"]])
+def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        source = b'print("never run")\n'
+        member = tarfile.TarInfo("fixture/setup.py")
+        member.size = len(source)
+        tar.addfile(member, io.BytesIO(source))
+    content = buffer.getvalue()
+    metadata = {
+        "info": {"home_page": "https://example.org"},
+        "releases": {"1": [{"upload_time_iso_8601": "2020-01-01T00:00:00Z"}]},
+        "urls": [
+            {
+                "packagetype": "sdist",
+                "filename": "a.tar.gz",
+                "url": "https://files.pythonhosted.org/a",
+                "digests": {"sha256": hashlib.sha256(content).hexdigest()},
+            }
+        ],
+    }
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, data):
+            self.data = data
+
+        def iter_content(self, size):
+            yield self.data
+
+        def close(self):
+            pass
+
+        def raise_for_status(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class Session:
+        def get(self, url, **kwargs):
+            return Response(
+                json.dumps(metadata).encode()
+                if url.startswith("https://pypi.org/")
+                else content
+            )
+
+    monkeypatch.setattr("requests.Session", Session)
+    monkeypatch.setattr(
+        "pipsentry.cli.PyPIClient", lambda: PyPIClient(tmp_path / "cache", Session())
+    )
+    (tmp_path / "requirements.txt").write_text("requests\n")
+    (tmp_path / "pyproject.toml").write_text('[project]\ndependencies=["requests"]\n')
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/main.py").write_text("import requests\n")
+    targets = {
+        "requirements": ["scan", str(tmp_path / "requirements.txt")],
+        "pyproject": ["scan", str(tmp_path / "pyproject.toml")],
+        "source": ["scan", str(tmp_path / "src")],
+        "check": ["check", "requests"],
+    }
+    assert main(targets[command] + mode) == 0
+    output = capsys.readouterr()
+    assert not output.err
+    if mode:
+        report = json.loads(output.out)
+        assert (
+            report["version"] == "2.1.0"
+            if mode == ["--sarif"]
+            else "requests" in report["packages"]
+        )
+    else:
+        assert "requests:" in output.out
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["check"],
+        ["scan", "/does-not-exist"],
+        ["check", "requests", "--json", "--sarif"],
+    ],
+)
+def test_usage_errors_exit_two(args):
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2
+
+
+def test_invalid_name_is_json_error_not_crash(capsys):
+    assert main(["check", "../oops", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["warnings"]
+
+
+def test_cli_fails_for_high_risk(monkeypatch, capsys):
+    items = [finding("missing")]
+    monkeypatch.setattr(
+        "pipsentry.cli.inspect_packages",
+        lambda packages, client, **_: (
+            {"bad": {"findings": items, "risk": score_findings(items)}},
+            [],
+        ),
+    )
+    assert main(["check", "bad", "--json", "--fail-on-high"]) == 1
+    assert '"score": 70' in capsys.readouterr().out
+
+
+def test_cli_reports_incomplete_scan(monkeypatch, capsys):
+    items = [finding("incomplete")]
+    monkeypatch.setattr(
+        "pipsentry.cli.inspect_packages",
+        lambda packages, client, **_: (
+            {"pkg": {"findings": items, "risk": score_findings(items)}},
+            [],
+        ),
+    )
+    assert main(["check", "pkg", "--sarif"]) == 1
+    assert '"ruleId": "incomplete"' in capsys.readouterr().out
+
+
+def test_registry_outage_still_reports_typosquat():
+    class Offline:
+        def get(self, name):
+            raise PyPIError("offline")
+
+    reports, errors = inspect_packages({"reqeusts"}, Offline())
+    checks = {f["check"] for f in reports["reqeusts"]["findings"]}
+    assert checks == {"typosquat", "incomplete"}
+    assert errors
+
+
+class Registry:
+    """Just enough PyPI metadata for the registry checks to pass quietly."""
+
+    def get(self, package):
+        return {
+            "info": {"home_page": "https://example.org"},
+            "releases": {
+                v: [{"upload_time_iso_8601": f"20{v}-01-01T00:00:00Z"}]
+                for v in ("20", "21", "22")
+            },
+            "urls": [],
+        }
+
+
+def test_no_download_never_runs_static_analysis(monkeypatch):
+    class Forbidden:
+        def __init__(self, client):
+            pass
+
+        def run(self, package):
+            raise AssertionError("archives must not be downloaded")
+
+    monkeypatch.setattr("pipsentry.cli.StaticAnalysisCheck", Forbidden)
+    reports, errors = inspect_packages({"six"}, Registry(), download=False)
+    assert errors == []
+    assert not [f for f in reports["six"]["findings"] if f["check"] == "incomplete"]
+    with pytest.raises(AssertionError):
+        inspect_packages({"six"}, Registry())
+
+
+def test_no_download_is_visible_in_every_output(monkeypatch, capsys):
+    seen = []
+
+    def fake(packages, client, download=True):
+        seen.append(download)
+        return {p: {"findings": [], "risk": score_findings([])} for p in packages}, []
+
+    monkeypatch.setattr("pipsentry.cli.inspect_packages", fake)
+    assert main(["check", "six", "--no-download", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["source_checked"] is False
+    assert main(["check", "six", "--no-download"]) == 0
+    assert "Source code was not checked" in capsys.readouterr().out
+    assert seen == [False, False]
+
+
+def test_version_flag(capsys):
+    from pipsentry import __version__
+
+    with pytest.raises(SystemExit) as stop:
+        main(["--version"])
+    assert stop.value.code == 0
+    assert capsys.readouterr().out.strip() == f"pipsentry {__version__}"

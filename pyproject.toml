@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools==75.8.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pipsentry"
+dynamic = ["version"]
+description = "A pre-install supply-chain risk scanner for Python projects"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+readme = "README.md"
+authors = [{ name = "krishnav gupta" }]
+keywords = ["security", "supply-chain", "typosquatting", "pypi", "dependencies", "sarif"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = ["packaging==26.4", "requests==2.32.3", "rich==13.9.4"]
+
+[project.urls]
+Homepage = "https://github.com/krishnav2007/pipsentry"
+Issues = "https://github.com/krishnav2007/pipsentry/issues"
+Changelog = "https://github.com/krishnav2007/pipsentry/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = ["pytest==8.3.4", "ruff==0.9.4"]
+
+[project.scripts]
+pipsentry = "pipsentry.cli:main"
+pipsentry-pre-commit = "pipsentry.hooks:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+# Fixtures imitate other people's code; their exact lines are asserted on.
+extend-exclude = ["tests/fixtures"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pipsentry.__version__" }
+
+[tool.setuptools.package-data]
+pipsentry = ["data/*.json"]
+
+[tool.ruff.lint]
+extend-select = ["I"]

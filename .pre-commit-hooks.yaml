@@ -1,0 +1,7 @@
+- id: pipsentry
+  name: PipSentry dependency scan
+  entry: pipsentry-pre-commit
+  language: python
+  pass_filenames: true
+  # Must match pipsentry.extract.is_manifest.
+  files: '(^|/)requirements[^/]*\.(txt|in)$|(^|/)requirements/[^/]+\.(txt|in)$|(^|/)pyproject\.toml$'

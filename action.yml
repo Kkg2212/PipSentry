@@ -1,0 +1,22 @@
+name: PipSentry
+description: Inspect newly added Python dependency names without executing their source
+
+inputs:
+  base:
+    description: Base commit SHA
+    required: true
+  head:
+    description: Head commit SHA
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install PipSentry
+      shell: bash
+      run: python -m pip install "$GITHUB_ACTION_PATH"
+    - name: Check added dependency names
+      shell: bash
+      env:
+        PIPSENTRY_BASE: ${{ inputs.base }}
+        PIPSENTRY_HEAD: ${{ inputs.head }}
+      run: python "$GITHUB_ACTION_PATH/scripts/check_added.py" "$PIPSENTRY_BASE" "$PIPSENTRY_HEAD"

@@ -1,0 +1,153 @@
+"""The pre-commit hook and the pull-request check used by the GitHub Action."""
+
+import importlib.util
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from pipsentry.hooks import main as hook
+
+
+@pytest.fixture
+def pr_check():
+    path = Path(__file__).resolve().parents[1] / "scripts/check_added.py"
+    spec = importlib.util.spec_from_file_location("check_added", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _commit(repo: Path, message: str) -> str:
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True
+        ).stdout
+
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        message,
+    )
+    return git("rev-parse", "HEAD").decode().strip()
+
+
+def test_git_inventory_resolves_nested_files_and_rejects_escape(
+    tmp_path, monkeypatch, pr_check
+):
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True
+        ).stdout
+
+    git("init", "-q")
+    (tmp_path / "requirements.txt").write_text("-r nested.txt\n")
+    (tmp_path / "nested.txt").write_text("requests\n")
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    )
+    base = git("rev-parse", "HEAD").decode().strip()
+    (tmp_path / "nested.txt").write_text("requests\nPyYAML\n")
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "head",
+    )
+    monkeypatch.chdir(tmp_path)
+    assert pr_check.inventory(base) == ({"requests"}, [])
+    assert pr_check.inventory("HEAD") == ({"requests", "pyyaml"}, [])
+    seen = []
+    monkeypatch.setattr(
+        pr_check,
+        "inspect_packages",
+        lambda packages, client, **_: (seen.append(packages) or {}, []),
+    )
+    assert pr_check.main([base, "HEAD"]) == 0
+    assert seen == [{"pyyaml"}]
+    assert pr_check.main(["nonexistent-ref", "HEAD"]) == 1
+    (tmp_path / "nested.txt").write_text("-r /etc/passwd\n")
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "escape",
+    )
+    assert "escapes" in pr_check.inventory("HEAD")[1][0]
+
+
+def test_hook_scans_actual_files_and_retains_failure(monkeypatch):
+    calls = []
+
+    def scan(args):
+        calls.append(args)
+        return int(args[1].endswith("pyproject.toml"))
+
+    monkeypatch.setattr("pipsentry.hooks.scan", scan)
+    assert hook(["pyproject.toml", "nested/requirements-dev.txt"]) == 1
+    assert calls == [
+        ["scan", "pyproject.toml", "--fail-on-high"],
+        ["scan", "nested/requirements-dev.txt", "--fail-on-high"],
+    ]
+    assert hook([]) == 0
+
+
+def test_hook_passes_options_through(monkeypatch):
+    calls = []
+    monkeypatch.setattr("pipsentry.hooks.scan", lambda args: calls.append(args) or 0)
+    assert hook(["--no-download", "requirements.txt"]) == 0
+    assert calls == [["scan", "requirements.txt", "--fail-on-high", "--no-download"]]
+
+
+def test_pr_is_not_failed_by_base_branch_warnings(tmp_path, monkeypatch, pr_check):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "requirements.txt").write_text(
+        "--index-url https://example.invalid\nrequests\n"
+    )
+    base = _commit(tmp_path, "base")
+    (tmp_path / "requirements.txt").write_text(
+        "# moved down a line\n--index-url https://example.invalid\nrequests\n"
+    )
+    head = _commit(tmp_path, "head")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        pr_check, "inspect_packages", lambda packages, client, **_: ({}, [])
+    )
+    _, warnings = pr_check.inventory(head)
+    assert warnings == [
+        "requirements.txt:2: unsupported pip option: --index-url https://example.invalid"
+    ]
+    assert pr_check.main([base, head]) == 0
+
+
+def test_large_unrelated_text_file_does_not_fail_inventory(
+    tmp_path, monkeypatch, pr_check
+):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "requirements.txt").write_text("-r common.in\n")
+    (tmp_path / "common.in").write_text("requests\n")
+    (tmp_path / "dataset.txt").write_text("x" * 4096)
+    head = _commit(tmp_path, "head")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pr_check, "MAX_MANIFEST", 1024)
+    assert pr_check.inventory(head) == ({"requests"}, [])

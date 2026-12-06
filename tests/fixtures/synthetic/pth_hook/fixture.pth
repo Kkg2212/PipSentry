@@ -1,0 +1,2 @@
+# Test data only. Never placed in site-packages, so never executed.
+import sys; print("harmless fixture", file=sys.stderr)
