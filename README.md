@@ -65,33 +65,7 @@ Exit codes:
 | 1 | A package scored high (with `--fail-on-high`), a check couldn't finish (PyPI unreachable, archive too big or unreadable), or a line in your manifest couldn't be understood (`-e .`, `--index-url`, an invalid requirement). |
 | 2 | Bad arguments or a path that doesn't exist. |
 
-An incomplete scan fails on purpose. A check that didn't run shouldn't look the same as a check that passed.
-
-<details>
-<summary>Example JSON output</summary>
-
-```json
-{
-  "packages": {
-    "reqeusts": {
-      "findings": [
-        {"check": "typosquat", "reason": "Similar to popular package(s): requests; verify the intended name.", "file": null, "line": null, "snippet": null},
-        {"check": "missing", "reason": "reqeusts does not exist on PyPI; verify the name before installing.", "file": null, "line": null, "snippet": null}
-      ],
-      "risk": {
-        "score": 100,
-        "severity": "high",
-        "contributions": [{"signal": "missing", "points": 70}, {"signal": "typosquat", "points": 45}]
-      },
-      "declared_at": "requirements.txt:2"
-    }
-  },
-  "warnings": [],
-  "source_checked": true
-}
-```
-
-</details>
+Warnings such as `requirements.txt:4: unsupported pip option` omit the option value. Open the file at that line to investigate. Reports can still contain package names, local paths and snippets from downloaded code. Review them before sharing.
 
 ## What it checks
 
@@ -148,17 +122,10 @@ Every check has the same interface, `run(package) -> list[Finding]`, so adding o
 
 ### Reading hostile input safely
 
-Any package PyPI serves could be malicious, so every step has a limit:
-
-| Risk | What PipSentry does |
-|---|---|
-| Running the attacker's code | Nothing is installed, imported or executed. Code is only parsed with `ast`. |
-| Tampered downloads | Files only come from `files.pythonhosted.org`, with no redirects, and must match PyPI's SHA-256. |
-| Zip and tar bombs | Decompression is streamed and stops at 512 MiB. Downloads are capped at 64 MiB, archives at 50,000 entries and source files at 2 MiB. |
-| Path traversal and symlinks | Nothing is written to disk, so `../../.bashrc` goes nowhere, and links are never followed. |
-| Files built to be slow | Name lookups are bounded, so a crafted `a.b.b.b...` chain can't take quadratic time, and each signal keeps at most 100 examples. |
-| Secrets leaking through includes | `-r /proc/self/environ` and other includes outside the project are refused, so their contents can't end up in warnings or CI logs. |
-| Terminal injection | Control characters and Unicode bidi overrides from PyPI are shown as escapes. |
+- PipSentry sends package names to public PyPI and caches metadata locally for 24 hours. `--no-download` still queries PyPI.
+- Requirements includes must stay inside the project. PipSentry omits malformed requirements, private index values and raw network errors from diagnostics.
+- Downloads use HTTPS on `files.pythonhosted.org` with redirects disabled. PipSentry verifies SHA-256 and reads archive members without extracting or running them.
+- Limits per archive are 64 MiB downloaded, 512 MiB expanded data read, 50,000 entries and 2 MiB per source file.
 
 ## Use it in CI
 

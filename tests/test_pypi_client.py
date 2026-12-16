@@ -81,12 +81,12 @@ def test_corrupt_cache_is_not_trusted(tmp_path):
 
 
 def test_network_failure_is_not_reported_as_missing(tmp_path):
-    class Session:
-        def get(self, *args, **kwargs):
-            raise requests.ConnectionError("offline")
-
-    with pytest.raises(PyPIError):
-        PyPIClient(tmp_path, Session()).get("example")
+    session = Session(
+        [requests.ConnectionError("https://user:fake-token@example.invalid")]
+    )
+    with pytest.raises(PyPIError, match="ConnectionError") as error:
+        PyPIClient(tmp_path, session).get("example")
+    assert "fake-token" not in str(error.value)
 
 
 def test_pypi_response_is_cached_offline(tmp_path):

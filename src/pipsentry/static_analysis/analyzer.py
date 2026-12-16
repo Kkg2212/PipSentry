@@ -620,6 +620,8 @@ class StaticAnalysisCheck:
     def _inspect(self, item: dict) -> list[Finding]:
         """Download one file into a temporary folder, verify it, then analyse it."""
         filename = item["filename"]
+        if not filename.isprintable() or any(c in filename for c in "/\\:@?#"):
+            return [Finding("incomplete", "Invalid archive filename.")]
         if isinstance(item.get("size"), int) and item["size"] > MAX_ARCHIVE:
             megabytes = item["size"] // (1024 * 1024)
             limit = MAX_ARCHIVE // (1024 * 1024)
@@ -642,7 +644,9 @@ class StaticAnalysisCheck:
                 or not isinstance(digest, str)
                 or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)
             ):
-                raise ValueError("Download URL or SHA-256 digest is invalid")
+                return [
+                    Finding("incomplete", "Download URL or SHA-256 digest is invalid")
+                ]
             with tempfile.TemporaryDirectory(prefix="pipsentry-") as directory:
                 target = Path(directory) / "download"
                 logger.info("Downloading %s for static analysis", filename)
@@ -651,14 +655,20 @@ class StaticAnalysisCheck:
                 except (requests.ConnectionError, requests.Timeout) as exc:
                     # The file host sometimes drops a long download. One retry
                     # after a short pause fixes that without hammering it.
-                    logger.info("Retrying %s after: %s", filename, exc)
+                    logger.info("Retrying %s after %s", filename, type(exc).__name__)
                     time.sleep(RETRY_DELAY)
                     sha256 = self._download(url, target)
                 if sha256 != digest.lower():
-                    raise ValueError("SHA-256 of the download does not match PyPI")
+                    return [
+                        Finding(
+                            "incomplete", f"SHA-256 of {filename} does not match PyPI"
+                        )
+                    ]
                 if filename.endswith(".whl"):
                     return analyze_wheel(target, filename)
                 return analyze_tar(target)
+        except _LimitExceeded as exc:
+            return [Finding("incomplete", f"{filename}: {exc}")]
         except (
             requests.RequestException,
             OSError,
@@ -666,8 +676,12 @@ class StaticAnalysisCheck:
             TypeError,
             AttributeError,
         ) as exc:
-            logger.debug("Could not inspect %s: %s", filename, exc)
-            return [Finding("incomplete", f"Could not inspect {filename}: {exc}")]
+            # Transport and URL parser errors can include credentials or tokens.
+            return [
+                Finding(
+                    "incomplete", f"Could not inspect {filename}: {type(exc).__name__}"
+                )
+            ]
 
     def _download(self, url: str, target: Path) -> str:
         """Save ``url`` to ``target``, capped at MAX_ARCHIVE. Returns its SHA-256."""
@@ -676,14 +690,13 @@ class StaticAnalysisCheck:
         with self.session.get(
             url, stream=True, timeout=30, allow_redirects=False
         ) as response:
-            response.raise_for_status()
             if response.status_code != 200:
-                raise ValueError("Unexpected download response")
+                raise requests.HTTPError(response=response)
             with target.open("wb") as output:
                 for chunk in response.iter_content(65536):
                     total += len(chunk)
                     if total > MAX_ARCHIVE:
-                        raise ValueError("Archive exceeds the download size limit")
+                        raise _LimitExceeded("Archive exceeds the download size limit")
                     checksum.update(chunk)
                     output.write(chunk)
         return checksum.hexdigest()

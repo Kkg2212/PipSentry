@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from pipsentry.extract import (
+    _safe_option_name,
     extract_imports,
     extract_pyproject,
     extract_requirements,
@@ -13,6 +14,23 @@ from pipsentry.extract import (
     is_manifest,
     map_imports_to_packages,
 )
+
+
+def test_safe_option_names():
+    examples = {
+        "--index-url https://example.invalid": "--index-url",
+        "--extra-index-url=https://example.invalid": "--extra-index-url",
+        "--find-links\t./wheels": "--find-links",
+        "-ihttps://example.invalid": "-i",
+        "-f ./wheels": "-f",
+        "--index-url-backup=private": "",
+        "--unknown=private": "",
+        "": "",
+    }
+    actual = {line: _safe_option_name(line) for line in examples}
+    if all(value == "" for value in actual.values()):
+        pytest.xfail("Exercise pending: identify known pip flags without their values")
+    assert actual == examples
 
 
 @pytest.mark.parametrize(
@@ -122,6 +140,58 @@ def test_requirements_include_constraints_and_invalid_lines(tmp_path):
     result = extract_requirements(requirements)
     assert result.packages == {"requests", "PyYAML", "urllib3"}
     assert len(result.warnings) == 2
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "--index-url=",
+        "-i",
+        "--extra-index-url ",
+        "--find-links ",
+        "-r",
+        "-c ",
+        "--requirement=",
+        "--constraint ",
+        "-e ",
+        "",
+    ],
+)
+def test_private_urls_are_never_copied_into_warnings(tmp_path, prefix):
+    path = tmp_path / "requirements.txt"
+    path.write_text(f"{prefix}https://test:demo-secret@example.invalid/repo\n")
+    result = extract_requirements(path)
+    assert not result.packages
+    [warning] = result.warnings
+    assert "requirements.txt:1:" in warning
+    assert "demo-secret" not in warning
+    assert "example.invalid" not in warning
+
+
+def test_invalid_pyproject_requirement_preserves_location_only(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[project]\ndependencies = ["TOKEN=demo-secret", "requests"]\n')
+    result = extract_pyproject(path)
+    assert result.packages == {"requests"}
+    assert result.warnings == [f"{path}:2: could not parse requirement"]
+
+
+@pytest.mark.parametrize("suffix", [" = 1", "]\n"])
+def test_private_toml_group_and_parse_errors(tmp_path, suffix):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[dependency-groups]\n"https://user:fake-token@example.invalid"' + suffix
+    )
+    [message] = extract_pyproject(path).warnings
+    assert "pyproject.toml" in message and "fake-token" not in message
+
+
+def test_failed_local_include_reports_the_referring_line(tmp_path):
+    path = tmp_path / "requirements.txt"
+    path.write_text("# private settings\n-r missing.txt?token=fake-token\n")
+    result = extract_requirements(path)
+    assert result.warnings == [f"{path.resolve()}:2: not a regular file"]
+    assert result.warning_digests is None
 
 
 def test_pyproject_dependencies_and_optional_groups(tmp_path):

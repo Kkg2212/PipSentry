@@ -8,6 +8,7 @@ import argparse
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 from packaging.utils import canonicalize_name
@@ -29,9 +30,10 @@ def git(*args: str) -> bytes:
     ).stdout
 
 
-def inventory(ref: str) -> tuple[set[str], list[str]]:
+def inventory(ref: str) -> tuple[set[str], list[tuple[str, bytes]]]:
     """Dependency names declared in the manifests at ``ref``.
 
+    Each warning pairs a printable message with a private comparison digest.
     Manifests are copied out of git into a temp folder first. Other .txt and .in
     files are copied while there's room, because a requirements file can -r
     them, but a big unrelated data file shouldn't make every PR fail.
@@ -62,7 +64,7 @@ def inventory(ref: str) -> tuple[set[str], list[str]]:
                 or not path.resolve().is_relative_to(root)
             ):
                 if manifest:
-                    warnings.append(f"{name}: unsupported manifest entry")
+                    warnings.append((f"{name}: unsupported manifest entry", b""))
                 continue
             (manifests if manifest else includable).append((path, oid, int(size)))
         total = 0
@@ -70,7 +72,7 @@ def inventory(ref: str) -> tuple[set[str], list[str]]:
             name = path.relative_to(root).as_posix()
             if size > MAX_MANIFEST or total + size > MAX_SNAPSHOT:
                 if is_manifest(path):
-                    warnings.append(f"{name}: manifest size limit exceeded")
+                    warnings.append((f"{name}: manifest size limit exceeded", b""))
                 continue
             total += size
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,13 +81,16 @@ def inventory(ref: str) -> tuple[set[str], list[str]]:
             if not path.exists():
                 continue
             result = (
-                extract_pyproject(path)
+                extract_pyproject(path, compare_warnings=True)
                 if path.name == "pyproject.toml"
-                else extract_requirements(path, boundary=root)
+                else extract_requirements(path, boundary=root, compare_warnings=True)
             )
             packages.update(canonicalize_name(name) for name in result.packages)
             # Show repository paths, not the temporary folder.
-            warnings.extend(w.replace(f"{root}/", "") for w in result.warnings)
+            digests = result.warning_digests or {}
+            for index, warning in enumerate(result.warnings):
+                message = warning.replace(f"{root}/", "")
+                warnings.append((message, digests.get(index, b"")))
     return packages, warnings
 
 
@@ -108,9 +113,16 @@ def main(argv: list[str] | None = None) -> int:
     except (subprocess.CalledProcessError, OSError, ValueError) as exc:
         render_terminal({}, [f"Could not compare Git trees: {exc}"])
         return 1
-    # Problems that were already on the base branch aren't this PR's fault.
-    known = {_without_lines(w) for w in before_warnings}
-    new_warnings = [w for w in after_warnings if _without_lines(w) not in known]
+    # Match each old warning once. Different private URLs can have identical
+    # public messages, and adding a second copy should still fail review.
+    known = Counter((_without_lines(w), digest) for w, digest in before_warnings)
+    new_warnings = []
+    for warning, digest in after_warnings:
+        key = (_without_lines(warning), digest)
+        if known[key]:
+            known[key] -= 1
+        else:
+            new_warnings.append(warning)
     reports, errors = inspect_packages(after - before, PyPIClient())
     warnings = new_warnings + errors
     render_terminal(reports, warnings)

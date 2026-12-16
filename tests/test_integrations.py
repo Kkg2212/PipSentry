@@ -40,36 +40,12 @@ def _commit(repo: Path, message: str) -> str:
 def test_git_inventory_resolves_nested_files_and_rejects_escape(
     tmp_path, monkeypatch, pr_check
 ):
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True
-        ).stdout
-
-    git("init", "-q")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "requirements.txt").write_text("-r nested.txt\n")
     (tmp_path / "nested.txt").write_text("requests\n")
-    git("add", ".")
-    git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-qm",
-        "base",
-    )
-    base = git("rev-parse", "HEAD").decode().strip()
+    base = _commit(tmp_path, "base")
     (tmp_path / "nested.txt").write_text("requests\nPyYAML\n")
-    git("add", ".")
-    git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-qm",
-        "head",
-    )
+    _commit(tmp_path, "head")
     monkeypatch.chdir(tmp_path)
     assert pr_check.inventory(base) == ({"requests"}, [])
     assert pr_check.inventory("HEAD") == ({"requests", "pyyaml"}, [])
@@ -83,17 +59,9 @@ def test_git_inventory_resolves_nested_files_and_rejects_escape(
     assert seen == [{"pyyaml"}]
     assert pr_check.main(["nonexistent-ref", "HEAD"]) == 1
     (tmp_path / "nested.txt").write_text("-r /etc/passwd\n")
-    git("add", ".")
-    git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-qm",
-        "escape",
-    )
-    assert "escapes" in pr_check.inventory("HEAD")[1][0]
+    _commit(tmp_path, "escape")
+    _, [(message, _)] = pr_check.inventory("HEAD")
+    assert "escapes" in message
 
 
 def test_hook_scans_actual_files_and_retains_failure(monkeypatch):
@@ -133,11 +101,31 @@ def test_pr_is_not_failed_by_base_branch_warnings(tmp_path, monkeypatch, pr_chec
     monkeypatch.setattr(
         pr_check, "inspect_packages", lambda packages, client, **_: ({}, [])
     )
-    _, warnings = pr_check.inventory(head)
-    assert warnings == [
-        "requirements.txt:2: unsupported pip option: --index-url https://example.invalid"
-    ]
+    _, [(message, _)] = pr_check.inventory(head)
+    assert message.startswith("requirements.txt:2: unsupported pip option")
+    assert "example.invalid" not in message
     assert pr_check.main([base, head]) == 0
+
+
+@pytest.mark.parametrize("change", ["replace", "duplicate"])
+def test_pr_still_flags_new_private_warnings(
+    tmp_path, monkeypatch, pr_check, capsys, change
+):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    path = tmp_path / "requirements.txt"
+    option = "--index-url https://user:demo-password@example.invalid/simple\n"
+    path.write_text(option)
+    base = _commit(tmp_path, "base")
+    path.write_text(
+        option * 2 if change == "duplicate" else option.replace("demo", "changed")
+    )
+    head = _commit(tmp_path, "head")
+    monkeypatch.chdir(tmp_path)
+    assert pr_check.main([base, head]) == 1
+    warning = capsys.readouterr().err
+    assert warning.count("unsupported pip option") == 1
+    assert "requirements.txt:" in warning
+    assert "password" not in warning and "example.invalid" not in warning
 
 
 def test_large_unrelated_text_file_does_not_fail_inventory(

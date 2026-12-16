@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
-import logging
 import os
 import re
 import sys
 import tomllib
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cache
 from importlib.resources import files
@@ -18,7 +19,6 @@ from pathlib import Path
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-logger = logging.getLogger(__name__)
 MAX_FILE = 2 * 1024 * 1024
 SKIPPED_DIRECTORIES = {
     ".venv",
@@ -42,6 +42,17 @@ class ExtractionResult:
     origins: dict[str, tuple[str, int]] = field(default_factory=dict)
     # canonical name -> spelling first seen, so Django and django count once.
     _spellings: dict[str, str] = field(default_factory=dict, repr=False)
+    # The PR check compares hidden values in memory. Never include these in reports.
+    warning_digests: dict[int, bytes] | None = field(
+        default=None, kw_only=True, repr=False
+    )
+
+    def warn_private(self, message: str, value: str) -> None:
+        """Keep the diagnostic separate from the line that may contain credentials."""
+        if self.warning_digests is not None:
+            data = value.encode(errors="surrogatepass")
+            self.warning_digests[len(self.warnings)] = hashlib.sha256(data).digest()
+        self.warnings.append(message)
 
     def add(self, name: str, path: str, line: int) -> None:
         """Record a name and where it was first declared.
@@ -77,22 +88,22 @@ def _add_requirement(text: str, result: ExtractionResult, path: str, line: int) 
     try:
         requirement = Requirement(text)
     except InvalidRequirement:
-        result.warnings.append(f"{path}:{line}: could not parse requirement: {text}")
+        result.warn_private(f"{path}:{line}: could not parse requirement", text)
         return
     result.add(requirement.name, path, line)
     if requirement.url:
-        result.warnings.append(
-            f"{path}:{line}: direct URL is not inspected; only the PyPI name is checked"
+        result.warn_private(
+            f"{path}:{line}: direct URL is not inspected; only the PyPI name is checked",
+            text,
         )
 
 
-def _logical_lines(text: str) -> list[tuple[int, str]]:
+def _logical_lines(text: str) -> Iterator[tuple[int, str]]:
     """Join lines that end in a backslash, like pip does, keeping line numbers.
 
     Joining first and numbering afterwards shifts every later line, and then
     SARIF results point at the wrong place.
     """
-    joined: list[tuple[int, str]] = []
     pending: str | None = None  # text of a line still being continued
     start = 1
     for number, raw in enumerate(text.splitlines(), 1):
@@ -101,21 +112,31 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
         if raw.endswith("\\"):
             pending += raw[:-1]
             continue
-        joined.append((start, pending + raw))
+        yield start, pending + raw
         pending = None
     if pending is not None:
-        joined.append((start, pending))
-    return joined
+        yield start, pending
 
 
-def extract_requirements(path: Path, boundary: Path | None = None) -> ExtractionResult:
+def _safe_option_name(line: str) -> str:
+    """TODO(me): Return only a known pip flag, never its value.
+
+    Recognize -i, -f, --index-url, --extra-index-url and --find-links.
+    Handle whitespace, --flag=value and attached short values (-iURL).
+    Return "" for anything else. See test_safe_option_names for examples.
+    """
+    return ""
+
+
+def extract_requirements(
+    path: Path, boundary: Path | None = None, *, compare_warnings: bool = False
+) -> ExtractionResult:
     """Read a requirements file plus anything it pulls in with -r or -c.
 
-    Includes have to stay inside ``boundary`` (by default the file's folder).
-    Otherwise a requirements file could say ``-r /proc/self/environ`` and the
-    parse warnings would print your environment variables into the CI log.
+    Includes must stay inside ``boundary`` (by default the file's folder).
+    Report a bad include at the referring line so its value stays private.
     """
-    result = ExtractionResult()
+    result = ExtractionResult(warning_digests={} if compare_warnings else None)
     visited: set[Path] = set()
     try:
         allowed = (boundary or path.parent).resolve()
@@ -123,17 +144,19 @@ def extract_requirements(path: Path, boundary: Path | None = None) -> Extraction
         result.warnings.append(f"{path}: {exc}")
         return result
 
-    def read_file(current: Path, depth: int = 0) -> None:
+    def read_file(parent: Path, target: str, location: str, depth: int = 0) -> None:
         try:
-            current = current.resolve()
-        except (OSError, RuntimeError) as exc:
-            result.warnings.append(f"{current}: {exc}")
+            current = (parent / target).resolve()
+        except (OSError, RuntimeError, ValueError):
+            result.warn_private(f"{location}: invalid requirements path", target)
             return
         if not current.is_relative_to(allowed):
-            result.warnings.append(f"{current}: include escapes {allowed}; not read")
+            result.warn_private(
+                f"{location}: include escapes project directory", target
+            )
             return
         if depth > 64 or len(visited) >= 1000:
-            result.warnings.append(f"{current}: requirements include limit exceeded")
+            result.warnings.append(f"{location}: requirements include limit exceeded")
             return
         if current in visited:
             return
@@ -142,46 +165,66 @@ def extract_requirements(path: Path, boundary: Path | None = None) -> Extraction
             if not current.is_file():
                 raise ValueError("not a regular file")
             text = _read_bounded(current).decode("utf-8-sig")
-        except (OSError, UnicodeError, ValueError) as exc:
-            result.warnings.append(f"{current}: {exc}")
+        except OSError as exc:
+            result.warn_private(
+                f"{location}: could not read file ({type(exc).__name__})", target
+            )
+            return
+        except ValueError as exc:
+            result.warn_private(f"{location}: {exc}", target)
             return
         for number, raw in _logical_lines(text):
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            line = re.split(r"\s+#", line, maxsplit=1)[0].strip()
+            if "#" in line:
+                line = re.split(r"\s+#", line, maxsplit=1)[0].rstrip()
             source = f"{current}:{number}"
             parts = line.split(maxsplit=1)
             if parts[0] in ("-r", "--requirement", "-c", "--constraint"):
-                if len(parts) == 1:
-                    result.warnings.append(f"{source}: missing included file")
-                else:
-                    read_file(current.parent / parts[1], depth + 1)
-            elif line.startswith(("-r", "-c")) and not line.startswith("--"):
-                read_file(current.parent / line[2:].strip(), depth + 1)
-            elif line.startswith("--requirement=") or line.startswith("--constraint="):
-                read_file(current.parent / line.split("=", 1)[1], depth + 1)
+                target = parts[1] if len(parts) == 2 else ""
+            elif line.startswith(("-r", "-c")):
+                target = line[2:].strip()
+            elif line.startswith(("--requirement=", "--constraint=")):
+                target = line.split("=", 1)[1].strip()
             elif line.startswith("-"):
-                result.warnings.append(f"{source}: unsupported pip option: {line}")
+                option = _safe_option_name(line)
+                message = f"{source}: unsupported pip option"
+                result.warn_private(f"{message}: {option}" if option else message, line)
+                continue
             else:
                 # Hashes are pip options, not part of PEP 508 requirement syntax.
-                _add_requirement(
-                    re.split(r"\s+--hash(?:=|\s)", line, maxsplit=1)[0].strip(),
-                    result,
-                    str(current),
-                    number,
-                )
+                if "--hash" in line:
+                    line = re.split(r"\s+--hash(?:=|\s)", line, maxsplit=1)[0].rstrip()
+                _add_requirement(line, result, str(current), number)
+                continue
 
-    read_file(path)
+            if not target:
+                result.warnings.append(f"{source}: missing included file")
+            elif "://" in target or target.startswith("//"):
+                # A URL turned into a Path would appear in filesystem errors.
+                result.warn_private(f"{source}: remote include is not inspected", line)
+            else:
+                read_file(current.parent, target, source, depth + 1)
+
+    read_file(path.parent, path.name, str(path))
     return result
 
 
-def extract_pyproject(path: Path) -> ExtractionResult:
+def extract_pyproject(
+    path: Path, *, compare_warnings: bool = False
+) -> ExtractionResult:
     """Every list pip installs from: runtime, optional, build-system and PEP 735 groups."""
-    result = ExtractionResult()
+    result = ExtractionResult(warning_digests={} if compare_warnings else None)
     try:
         text = _read_bounded(path).decode("utf-8-sig")
         document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        # Some parser errors repeat keys from the document.
+        line = getattr(exc, "lineno", None)
+        location = f"{path}:{line}" if line else str(path)
+        result.warn_private(f"{location}: invalid TOML", getattr(exc, "msg", str(exc)))
+        return result
     except (OSError, UnicodeError, ValueError) as exc:
         result.warnings.append(f"{path}: {exc}")
         return result
@@ -221,14 +264,16 @@ def extract_pyproject(path: Path) -> ExtractionResult:
                 group = [item for item in group if not isinstance(item, dict)]
             groups.append((name, group))
     for name, group in groups:
+        # An arbitrary TOML key could itself be a URL or a pasted assignment.
+        label = name if re.fullmatch(r"[A-Za-z0-9_.-]+", name) else "dependency group"
         if not isinstance(group, list):
-            result.warnings.append(f"{path}: {name} must be an array")
+            result.warn_private(f"{path}: {label} must be an array", name)
             continue
         for requirement in group:
             if isinstance(requirement, str):
                 _add_requirement(requirement, result, str(path), line_of(requirement))
             else:
-                result.warnings.append(f"{path}: {name} entries must be strings")
+                result.warn_private(f"{path}: {label} entries must be strings", name)
     dynamic = project.get("dynamic", [])
     if not isinstance(dynamic, list) or not all(
         isinstance(item, str) for item in dynamic

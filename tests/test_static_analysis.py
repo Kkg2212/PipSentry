@@ -59,6 +59,16 @@ def test_invalid_url_returns_incomplete():
     assert StaticAnalysisCheck(Client()).run("example")[0].check == "incomplete"
 
 
+@pytest.mark.parametrize("field", ["filename", "url"])
+def test_malformed_archive_metadata_is_not_echoed(field, caplog):
+    caplog.set_level("DEBUG")
+    entry = release_file("sdist", "a.tar.gz", b"")
+    entry[field] = "https://files.pythonhosted.org:fake-secret/a.tar.gz"
+    [finding] = StaticAnalysisCheck(Client({"urls": [entry]})).run("example")
+    assert finding.check == "incomplete"
+    assert "fake-secret" not in finding.reason + caplog.text
+
+
 def test_static_source_detects_patterns_without_execution():
     source = b'import subprocess\nsubprocess.run(["echo", "never executed"])\neval("1")\nx = ".ssh/id_rsa"\n'
     found = analyze_source(source, "package/setup.py")
@@ -705,8 +715,8 @@ def test_only_the_top_level_setup_py_is_an_install_hook():
     assert "install_hook" not in signals(code, "pkg-1.0/mypyc/lib-rt/setup.py")
 
 
-def test_dropped_download_is_retried_once(monkeypatch):
-    monkeypatch.setattr(analyzer, "RETRY_DELAY", 0)
+def test_dropped_download_is_retried_once_without_logging_credentials(caplog):
+    caplog.set_level("DEBUG")
     wheel = wheel_bytes({"p/__init__.py": b'eval("1")\n'})
     item = release_file("bdist_wheel", "p-1-py3-none-any.whl", wheel)
 
@@ -718,12 +728,17 @@ def test_dropped_download_is_retried_once(monkeypatch):
         def get(self, url, **kwargs):
             if self.failures:
                 self.failures -= 1
-                raise requests.ConnectionError("connection reset by peer")
+                raise requests.ConnectionError(
+                    "connection reset for user:fake-password"
+                )
             return super().get(url, **kwargs)
 
     client = Client({"info": {}, "urls": [item]})
     found = StaticAnalysisCheck(client, Flaky(1)).run("p")
     assert [f.check for f in found] == ["dynamic_exec"]
-    found = StaticAnalysisCheck(client, Flaky(2)).run("p")
+    offline = Flaky(2)
+    found = StaticAnalysisCheck(client, offline).run("p")
+    assert offline.failures == 0
     assert [f.check for f in found] == ["incomplete"]
-    assert "connection reset" in found[0].reason
+    assert "ConnectionError" in found[0].reason
+    assert "fake-password" not in found[0].reason + caplog.text

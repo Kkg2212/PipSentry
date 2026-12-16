@@ -12,7 +12,7 @@ You can't check a package until you know its name. PipSentry reads three kinds o
 
 **Import names aren't package names.** `import yaml` comes from `PyYAML`. This is a security problem, not a cosmetic one: `jwt` and `dotenv` are real but *different* projects from `PyJWT` and `python-dotenv`. A wrong mapping means the scanner happily checks the wrong code. Namespace roots like `google` are shared by dozens of projects, so a bare `import google` gets a warning instead of a guess.
 
-**Includes can leak secrets.** A malicious requirements file can say `-r /proc/self/environ`. Every line of that file fails to parse, and if the scanner prints "could not parse requirement: AWS_SECRET_ACCESS_KEY=..." into a CI log, it has just leaked your secrets. Includes therefore have to stay inside the project folder. The general rule is that untrusted input shouldn't get to choose which files you read.
+**Includes can leak secrets.** A requirements file can ask the scanner to read a private file. PipSentry resolves local includes and checks that they stay inside the project folder. It also leaves the contents of malformed lines out of warnings.
 
 ## 2. Does the package exist? (slopsquatting)
 
@@ -132,3 +132,13 @@ The synthetic "malware" fixtures are harmless imitations, and the generated typo
 - **Validate data at the boundary.** Valid JSON can still have the wrong types. PyPI responses and cache files are shape-checked before anything uses them.
 - **Small parsing bugs drop dependencies.** Some editors start UTF-8 files with an invisible byte-order mark. Decoded as plain `utf-8`, the first requirement becomes `﻿requests`, which isn't a valid name, so it was silently never checked. `utf-8-sig` fixes it.
 - **Clean up on failure, not only on success.** The download folder is a `TemporaryDirectory`, so it's deleted even when verification fails halfway through.
+
+## 11. Milestone 1 — Keeping credentials out of scan errors
+
+A private package index URL can contain a password or an access token. Repeating a bad line in a warning copies that secret into terminals, JSON, SARIF and CI logs. Even a network exception can contain the URL. Escaping terminal control characters leaves an ordinary password readable.
+
+PipSentry builds a short warning where it detects the problem. For example, `requirements.txt:4: unsupported pip option` tells you where to look. A failed download can report `ConnectionError` without printing the original exception. Package names, file paths and downloaded source snippets can still appear in reports.
+
+**How pull requests work.** Two different index URLs produce the same public warning. To tell them apart, the PR check compares SHA-256 digests of the hidden inputs in memory. It ignores line numbers and matches each old warning once. Moving a line is fine. Changing the URL or adding a duplicate still triggers review. The digests stay private because someone could guess a value and compare its hash. Ordinary scans skip this step.
+
+**Your exercise.** Implement `_safe_option_name` in `src/pipsentry/extract.py`. Return just the recognized flag, or an empty string for anything unknown. The current fallback omits all flag names. Run `python -m pytest -q --runxfail tests/test_extract.py::test_safe_option_names` to see the expected values, then run the full suite. The exercise automatically stops showing as an expected failure once you return a label.

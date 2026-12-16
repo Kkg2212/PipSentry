@@ -132,7 +132,10 @@ class PyPIClient:
             else:
                 raise PyPIError(f"Unexpected PyPI HTTP status {response.status_code}")
         except (requests.RequestException, ValueError, RecursionError) as exc:
-            raise PyPIError(f"Could not query PyPI for {name}: {exc}") from exc
+            # Transport errors can echo authenticated URLs, including proxy details.
+            raise PyPIError(
+                f"Could not query PyPI for {name}: {type(exc).__name__}"
+            ) from None
         finally:
             self._next_request = max(self._next_request, time.monotonic() + 0.2)
             if response is not None:

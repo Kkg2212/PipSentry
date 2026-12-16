@@ -180,6 +180,56 @@ def test_invalid_name_is_json_error_not_crash(capsys):
     assert json.loads(capsys.readouterr().out)["warnings"]
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["scan", "https://user:fake-password@example.invalid/requirements.txt"],
+        ["scan", "//user:fake-password@example.invalid/requirements.txt"],
+        [
+            "scan",
+            "requirements.txt",
+            "--index-url",
+            "https://user:fake-password@example.invalid",
+        ],
+        ["check", "requests", "--token", "fake-password"],
+        ["check", "requests", "--json=https://user:fake-password@example.invalid"],
+        ["https://user:fake-password@example.invalid"],
+    ],
+)
+def test_argument_errors_do_not_echo_credentials(args, capsys):
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2
+    assert "fake-password" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"], ["--sarif"]])
+def test_private_input_stays_out_of_reports_and_logs(
+    mode, tmp_path, capsys, caplog, monkeypatch
+):
+    caplog.set_level("DEBUG")
+    monkeypatch.setenv("COLUMNS", "240")
+    url = "https://user:fake-password@example.invalid/simple?token=fake-token"
+    path = tmp_path / "requirements.txt"
+    path.write_text(f"--index-url {url}\ninvalid @ {url} extra text\n-r {url}\n")
+    for args in (["scan", str(path)], ["check", url]):
+        assert main([*args, "--verbose", *mode]) == 1
+        out, err = capsys.readouterr()
+        combined = out + err + caplog.text
+        for secret in ("fake-password", "fake-token", "example.invalid"):
+            assert secret not in combined
+        if args[0] == "scan":
+            for line in (1, 2, 3):
+                assert f"requirements.txt:{line}" in combined
+        if mode == ["--json"]:
+            report = json.loads(out)
+            assert report["warnings"] and not report["packages"]
+        elif mode == ["--sarif"]:
+            invocation = json.loads(out)["runs"][0]["invocations"][0]
+            assert not invocation["executionSuccessful"]
+            assert invocation["toolExecutionNotifications"]
+
+
 def test_cli_fails_for_high_risk(monkeypatch, capsys):
     items = [finding("missing")]
     monkeypatch.setattr(

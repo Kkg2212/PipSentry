@@ -5,6 +5,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
+from typing import NoReturn
 
 from packaging.utils import InvalidName
 
@@ -31,6 +32,14 @@ from pipsentry.static_analysis.analyzer import StaticAnalysisCheck
 logger = logging.getLogger(__name__)
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse repeats rejected values, even before the scanner starts.
+        if "//" in message or "@" in message:
+            message = "Invalid arguments. Use --help to see supported options."
+        super().error(message)
+
+
 def inspect_packages(
     packages: set[str], client: PyPIClient, download: bool = True
 ) -> tuple[dict, list[str]]:
@@ -41,19 +50,25 @@ def inspect_packages(
     fail the same way, so they're skipped and the package is marked incomplete.
     With ``download=False`` no archives are fetched and source code isn't read.
     """
-    offline_check: Check = TyposquatCheck()
+    offline_check = TyposquatCheck()
     registry_checks: list[Check] = [ExistenceCheck(client), MetadataCheck(client)]
     if download:
         registry_checks.append(StaticAnalysisCheck(client))
     reports = {}
     errors = []
     for package in sorted(packages):
+        # Validate before logging or using the input as a report key. InvalidName
+        # repeats the entire argument, which could be an authenticated URL.
+        try:
+            findings = offline_check.run(package)
+        except InvalidName:
+            errors.append("Invalid package name. Supply a PyPI project name.")
+            continue
         logger.info("Inspecting %s", package)
-        findings: list[Finding] = []
-        for check in [offline_check, *registry_checks]:
+        for check in registry_checks:
             try:
                 findings.extend(check.run(package))
-            except (PyPIError, InvalidName) as exc:
+            except PyPIError as exc:
                 errors.append(f"{package}: {exc}")
                 findings.append(Finding("incomplete", f"{type(check).__name__}: {exc}"))
                 break
@@ -76,7 +91,7 @@ def extract(path: Path) -> ExtractionResult:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return the exit code (see the README for what each means)."""
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="pipsentry",
         description="Check Python dependencies for supply-chain risk before installing them.",
     )
@@ -110,7 +125,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         command.add_argument(
             "-v", "--verbose", action="store_true", help="Log progress to stderr"
         )
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        parser.error("Unrecognized arguments. Use --help to see supported options.")
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
@@ -121,8 +138,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         packages = {args.package}
     else:
         path = Path(args.path)
-        if not path.exists():
-            parser.exit(2, f"PipSentry: path does not exist: {path}\n")
+        if "://" in args.path or not path.exists():
+            parser.exit(2, "PipSentry: scan requires an existing local path.\n")
         result = extract(path)
         packages, warnings, origins = result.packages, result.warnings, result.origins
     reports, errors = inspect_packages(packages, PyPIClient(), download=args.download)
