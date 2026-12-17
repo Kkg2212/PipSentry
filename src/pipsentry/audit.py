@@ -437,7 +437,7 @@ class _Audit:
                 if entry.name == "pyproject.toml":
                     project, scripts = folder, NO_SCRIPTS
                     try:
-                        info = entry.stat(follow_symlinks=False)
+                        info = Path(entry.path).lstat()
                         if (
                             stat.S_ISREG(info.st_mode)
                             and not is_link(info)
@@ -453,7 +453,13 @@ class _Audit:
                 path = Path(entry.path)
                 name = path.relative_to(self.root).as_posix()
                 try:
-                    info = entry.stat(follow_symlinks=False)
+                    # Windows DirEntry.stat can omit the volume and file IDs.
+                    # Use lstat so the identity check against the open handle is valid.
+                    info = (
+                        path.lstat()
+                        if os.name == "nt"
+                        else entry.stat(follow_symlinks=False)
+                    )
                     if BIDI.search(entry.name) or any(ord(c) < 32 for c in entry.name):
                         self.flag(
                             name,
