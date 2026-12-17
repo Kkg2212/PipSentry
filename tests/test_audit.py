@@ -86,7 +86,7 @@ def test_one_command_no_side_effects_or_snippets(
     monkeypatch.chdir(tmp_path)
     (tmp_path / "main.py").write_text("x = 1\n")
     assert main(["audit"]) == 0
-    assert "Files 1" in capsys.readouterr().out
+    assert "Files 1 • Folders 1 • Python 1 • " in capsys.readouterr().out
     (tmp_path / "requirements.txt").write_text("reqeusts\n")
     (tmp_path / ".env").write_text("SECRET=demo-private\n")
     (tmp_path / "setup.py").write_text(

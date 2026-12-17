@@ -105,6 +105,15 @@ BIDI = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
 KEY_HEADER = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 
 
+def _entry_stat(entry):
+    """Stat a directory entry without following links."""
+    # Windows DirEntry.stat can omit the volume and file IDs.
+    # Use lstat so the identity check against the open handle is valid.
+    if os.name == "nt":
+        return os.lstat(entry.path)
+    return entry.stat(follow_symlinks=False)
+
+
 def _read(path: Path, info: os.stat_result, size: int) -> bytes:
     flags = (
         os.O_RDONLY
@@ -437,7 +446,7 @@ class _Audit:
                 if entry.name == "pyproject.toml":
                     project, scripts = folder, NO_SCRIPTS
                     try:
-                        info = Path(entry.path).lstat()
+                        info = _entry_stat(entry)
                         if (
                             stat.S_ISREG(info.st_mode)
                             and not is_link(info)
@@ -453,13 +462,7 @@ class _Audit:
                 path = Path(entry.path)
                 name = path.relative_to(self.root).as_posix()
                 try:
-                    # Windows DirEntry.stat can omit the volume and file IDs.
-                    # Use lstat so the identity check against the open handle is valid.
-                    info = (
-                        path.lstat()
-                        if os.name == "nt"
-                        else entry.stat(follow_symlinks=False)
-                    )
+                    info = _entry_stat(entry)
                     if BIDI.search(entry.name) or any(ord(c) < 32 for c in entry.name):
                         self.flag(
                             name,
