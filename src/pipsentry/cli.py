@@ -141,7 +141,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     audit = commands.add_parser(
-        "audit", help="Authenticate and audit a local folder offline"
+        "audit",
+        help="Authenticate and audit a local folder offline",
+        description=(
+            "Show every high-risk finding with its path. "
+            "Group medium and low findings by type and count."
+        ),
     )
     audit.add_argument(
         "folder",
@@ -150,7 +155,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Folder to review (default: current directory)",
     )
     audit.add_argument(
-        "--json", action="store_true", help="Print the complete audit as JSON"
+        "--json",
+        action="store_true",
+        help="Include all recorded paths and reasons in JSON",
     )
     scan = commands.add_parser(
         "scan", help="Inspect dependencies from a file or directory"

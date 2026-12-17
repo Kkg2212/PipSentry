@@ -32,7 +32,13 @@ run `pipsentry audit ./project --json > report.json`. Keep reports private becau
 they include relative paths and package names.
 
 The audit recursively checks the selected working tree, including hidden folders.
-It prints reasons, locations, severity, totals and coverage gaps. Checks include
+The terminal shows each high-risk finding with its relative path, line number
+when available and reason. Medium and low findings are grouped separately by
+type, most frequent first. Counts refer to findings, so one file can contribute
+more than once. The summary also shows coverage gaps and omitted findings.
+Use `--json` to see every recorded path and reason.
+
+Checks include
 
 - Python build, import and startup hooks, decoded or downloaded code and environment transfers
 - Shell download-and-run patterns, disguised executables and suspicious filenames

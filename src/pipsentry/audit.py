@@ -24,7 +24,7 @@ from pipsentry.extract import (
     is_manifest,
     map_imports_to_packages,
 )
-from pipsentry.report import json_output, safe_terminal
+from pipsentry.report import json_output, render_audit
 from pipsentry.scoring import INCOMPLETE_SIGNALS, PARTIAL_SIGNALS, score_findings
 from pipsentry.static_analysis.analyzer import (
     MAX_SOURCE,
@@ -582,21 +582,5 @@ def run(path: Path, as_json: bool) -> int:
     if as_json:
         json_output(report)
     else:
-        print("PipSentry • Local audit of " + safe_terminal(root.name or "."))
-        print(
-            f"Files {s['files']} • Folders {s['directories']} • Python {s['python']} • "
-            f"Scripts {s['scripts']} • Archives {s['archives']} • Dependencies {s['dependencies']}"
-        )
-        print(
-            f"High {s['high']} • Medium {s['medium']} • Low {s['low']} • "
-            f"Coverage gaps {s['gaps']} • Omitted {s['omitted']}"
-        )
-        for item in report["findings"]:
-            location = item["path"] + (f":{item['line']}" if item["line"] else "")
-            print(
-                safe_terminal(
-                    f"[{item['severity'].upper()}] {location}  {item['check']} — {item['reason']}"
-                )
-            )
-        print("Offline static checks only. No live advisories or native-code analysis.")
+        render_audit(report)
     return int(bool(s["high"] or s["gaps"] or s["omitted"]))

@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
@@ -39,6 +40,76 @@ def _print(text: str, color: int = 0, *, error: bool = False) -> None:
     ):
         text = f"\033[{color}m{text}\033[0m"
     print(text, file=stream)
+
+
+_AUDIT_LABELS = {
+    "automatic_execution": "Files that may run automatically",
+    "credential_folder": "Credential storage folders",
+    "dynamic_exec": "Dynamic code execution",
+    "env_access": "Environment variable access",
+    "excluded": "Git history excluded",
+    "import_execution": "Code execution on import",
+    "incomplete": "Incomplete checks",
+    "in_tree_backend": "Local build backends",
+    "install_hook": "Installation hooks",
+    "native_code": "Possible native executables or libraries",
+    "no_python_code": "Archives without Python code",
+    "private_key": "Private key headers",
+    "sensitive_file": "Files that may contain credentials",
+    "startup_folder": "Startup folders",
+    "typosquat": "Possible package name typos",
+    "unpinned": "Unpinned dependencies",
+    "world_writable": "Paths writable by other users",
+}
+
+
+def _audit_label(item: dict) -> str:
+    # Free-form reasons can include filenames, line numbers and package names.
+    check = item["check"]
+    if check == "incomplete":
+        reason = item["reason"]
+        if reason == "Link or reparse point. Target not followed.":
+            return "Links skipped"
+        if reason.startswith("Entry limit reached."):
+            return "Entry limit reached, remaining files skipped"
+        if reason.endswith(": linked requirements file is not inspected"):
+            return "Skipped linked requirements files"
+    return _AUDIT_LABELS.get(check, check.replace("_", " ").capitalize())
+
+
+def render_audit(report: dict) -> None:
+    """Show high-risk locations and count other findings by severity and check."""
+    s = report["summary"]
+    _print("PipSentry • Local audit of " + report["scope"])
+    print(
+        f"Files {s['files']} • Folders {s['directories']} • Python {s['python']} • "
+        f"Scripts {s['scripts']} • Archives {s['archives']} • Dependencies {s['dependencies']}"
+    )
+    print(
+        f"High {s['high']} • Medium {s['medium']} • Low {s['low']} • "
+        f"Coverage gaps {s['gaps']} • Omitted {s['omitted']}"
+    )
+    groups = {"medium": Counter(), "low": Counter()}
+    if s["high"]:
+        print()
+    for item in report["findings"]:
+        level = item["severity"]
+        if level == "high":
+            location = item["path"] + (f":{item['line']}" if item["line"] else "")
+            _print(f"[HIGH] {location}  {item['check']} — {item['reason']}")
+        else:
+            groups[level][_audit_label(item)] += 1
+
+    for level, counts in groups.items():
+        if counts:
+            print(f"\n{level.capitalize()} findings by type")
+            for label, count in sorted(
+                counts.items(), key=lambda pair: (-pair[1], pair[0])
+            ):
+                _print(f"  {count:>5} × {label}")
+    if any(groups.values()):
+        print("\nRun the audit with --json for all recorded paths and reasons.")
+    print("Offline static checks only. No live advisories or native-code analysis.")
 
 
 TERMINAL_EXAMPLES = 3

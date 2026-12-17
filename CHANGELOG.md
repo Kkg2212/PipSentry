@@ -21,6 +21,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Changed
 
+- Show paths for high-risk audit findings and summarize medium and low findings by type and count in the terminal. JSON retains individual findings.
 - Reduce cache size, typo lookup time and runtime dependencies. Avoid echoing malformed private requirements.
 - Parse `exec` of a string literal as code instead of treating it as a payload. coverage's startup hook drops from high to medium.
 - Index each syntax tree in one pass. Static analysis is faster than before despite the added checks.
