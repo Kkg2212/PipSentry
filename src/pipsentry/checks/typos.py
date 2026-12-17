@@ -1,7 +1,6 @@
 """Compare package names with a snapshot of popular PyPI projects."""
 
-import json
-from functools import cache
+from functools import cache, cached_property
 from importlib.resources import files
 
 from packaging.utils import canonicalize_name
@@ -16,37 +15,37 @@ SUFFIXES = ("-dev", "-python", "-py", "-lib")
 CONFUSABLES = (("-", ""), ("rn", "m"), ("vv", "w"), ("0", "o"), ("1", "l"), ("i", "l"))
 
 
+def ranked_names() -> list[str]:
+    """Read the canonical snapshot in download order."""
+    return (
+        files("pipsentry")
+        .joinpath("data/top-packages.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+
+
 @cache
 def popular_packages() -> frozenset[str]:
-    """Load the bundled popular-package snapshot once, as canonical names."""
-    data = json.loads(
-        files("pipsentry")
-        .joinpath("data/top-packages.json")
-        .read_text(encoding="utf-8")
-    )
-    return frozenset(canonicalize_name(name) for name in data["packages"])
+    return frozenset(ranked_names())
 
 
-def levenshtein(left: str, right: str) -> int:
-    """Edit distance: the fewest one-letter insertions, deletions or substitutions
-    that turn ``left`` into ``right``. docs/LEARNING.md works through an example.
-    """
-    previous = list(range(len(right) + 1))
-    for i, a in enumerate(left, 1):
-        current = [i]
-        for j, b in enumerate(right, 1):
-            current.append(
-                min(current[-1] + 1, previous[j] + 1, previous[j - 1] + (a != b))
-            )
-        previous = current
-    return previous[-1]
-
-
-def swapped(a: str, b: str) -> bool:
-    """True if swapping two neighbouring letters turns a into b (reqeusts)."""
-    return len(a) == len(b) and any(
-        a[:i] + a[i + 1] + a[i] + a[i + 2 :] == b for i in range(len(a) - 1)
-    )
+def _one_edit(a: str, b: str) -> bool:
+    """Single edit or adjacent swap. Callers enforce a length difference <= 1."""
+    if len(a) > len(b):
+        a, b = b, a
+    for i, char in enumerate(a):
+        if char == b[i]:
+            continue
+        if len(a) < len(b):
+            return a[i:] == b[i + 1 :]
+        return a[i + 1 :] == b[i + 1 :] or (
+            i + 1 < len(a)
+            and char == b[i + 1]
+            and a[i + 1] == b[i]
+            and a[i + 2 :] == b[i + 2 :]
+        )
+    return len(a) != len(b)
 
 
 def skeleton(name: str) -> str:
@@ -56,11 +55,22 @@ def skeleton(name: str) -> str:
     return name
 
 
-def added_word(name: str, target: str) -> bool:
-    """True for python-requests, requests-dev and so on."""
-    return any(name == prefix + target for prefix in PREFIXES) or any(
-        name == target + suffix for suffix in SUFFIXES
-    )
+def _build_index(names: frozenset[str]):
+    # A single edit or adjacent swap on a target of 4+ letters leaves at
+    # least one end intact. Store references, not every possible mutation.
+    ends: dict[tuple[int, int, str], list[str]] = {}
+    lookalikes: dict[str, list[str]] = {}
+    for name in names:
+        if len(name) >= 4:
+            lookalikes.setdefault(skeleton(name), []).append(name)
+            for pos in (0, -1):
+                ends.setdefault((len(name), pos, name[pos]), []).append(name)
+    return ends, lookalikes
+
+
+@cache
+def _default_index():
+    return _build_index(popular_packages())
 
 
 class TyposquatCheck:
@@ -73,25 +83,42 @@ class TyposquatCheck:
             else frozenset(canonicalize_name(name) for name in popular)
         )
 
+    @cached_property
+    def _index(self):
+        if self.popular is popular_packages():
+            return _default_index()
+        return _build_index(self.popular)
+
+    def similar(self, name: str) -> list[str]:
+        """Find similar targets for a canonical name, excluding the name itself."""
+        ends, lookalikes = self._index
+        matches = set(lookalikes.get(skeleton(name), ()))
+        for prefix in PREFIXES:
+            if name.startswith(prefix):
+                candidate = name[len(prefix) :]
+                if len(candidate) >= 4 and candidate in self.popular:
+                    matches.add(candidate)
+        for suffix in SUFFIXES:
+            if name.endswith(suffix):
+                candidate = name[: -len(suffix)]
+                if len(candidate) >= 4 and candidate in self.popular:
+                    matches.add(candidate)
+        if len(name) >= 3:
+            for length in range(len(name) - 1, len(name) + 2):
+                for pos in (0, -1):
+                    for target in ends.get((length, pos, name[pos]), ()):
+                        if pos == -1 and name[0] == target[0]:
+                            continue
+                        if _one_edit(name, target):
+                            matches.add(target)
+        matches.discard(name)
+        return sorted(matches)
+
     def run(self, package: str) -> list[Finding]:
         name = canonicalize_name(package, validate=True)
         if name in self.popular:
             return []
-        matches = []
-        name_skeleton = skeleton(name)
-        for target in sorted(self.popular):
-            # Very short names are too close to everything to compare usefully.
-            if len(target) < 4:
-                continue
-            if (
-                added_word(name, target)
-                or name_skeleton == skeleton(target)
-                or swapped(name, target)
-                or (
-                    abs(len(name) - len(target)) <= 1 and levenshtein(name, target) == 1
-                )
-            ):
-                matches.append(target)
+        matches = self.similar(name)
         if matches:
             return [
                 Finding(

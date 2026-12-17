@@ -94,3 +94,23 @@ def test_terminal_shows_a_few_examples_per_signal(capsys):
     output = capsys.readouterr().out
     assert output.count("[env_access] r") == 3
     assert "4 more [env_access] findings" in output
+
+
+def test_sarif_levels_follow_package_severity():
+    reports = {
+        name: {
+            "findings": [{"check": "stale", "reason": "x", "file": None, "line": None}],
+            "risk": {"score": score, "severity": severity},
+        }
+        for name, score, severity in (
+            ("a", 5, "low"),
+            ("b", 45, "medium"),
+            ("c", 90, "high"),
+        )
+    }
+    results = sarif_report(reports, [])["runs"][0]["results"]
+    assert {r["properties"]["package"]: r["level"] for r in results} == {
+        "a": "note",
+        "b": "warning",
+        "c": "error",
+    }

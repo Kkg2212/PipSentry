@@ -1,1 +1,1 @@
-"""Package risk checks will live here."""
+"""Package identity, release and metadata checks."""

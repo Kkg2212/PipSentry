@@ -1,79 +1,103 @@
 """Terminal, JSON and SARIF output."""
 
 import json
+import os
+import sys
 from pathlib import Path
+from urllib.parse import quote
 
-from rich.console import Console
-from rich.text import Text
-
+from pipsentry import __version__
 from pipsentry.scoring import is_incomplete
 
-# Bidirectional-text controls can make code read differently from how it runs
-# ("Trojan Source", CVE-2021-42574), so they are shown as escapes too.
-BIDI_CONTROLS = (
-    set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {0x200E, 0x200F}
-)
+# Keep terminal controls, bidi overrides and undecodable filenames visible.
+_ESCAPES = {
+    code: f"\\u{code:04x}"
+    for code in (
+        *range(32),
+        *range(127, 160),
+        0x061C,
+        0x200E,
+        0x200F,
+        *range(0x2028, 0x202F),
+        *range(0x2066, 0x206A),
+    )
+}
 
 
 def safe_terminal(value: str) -> str:
-    """Escape control characters so a package name can't send escape codes to the terminal."""
-    return "".join(
-        f"\\u{ord(char):04x}"
-        if ord(char) < 32 or 127 <= ord(char) <= 159 or ord(char) in BIDI_CONTROLS
-        else char
-        for char in value
-    )
+    """Escape untrusted text before adding our own terminal colors."""
+    return value.translate(_ESCAPES).encode("utf-8", "backslashreplace").decode()
 
 
-# Big packages hit some signals hundreds of times. The terminal shows a few of
-# each and --json keeps them all.
+def _print(text: str, color: int = 0, *, error: bool = False) -> None:
+    stream = sys.stderr if error else sys.stdout
+    text = safe_terminal(text)
+    if (
+        color
+        and "NO_COLOR" not in os.environ
+        and (stream.isatty() or os.getenv("FORCE_COLOR"))
+    ):
+        text = f"\033[{color}m{text}\033[0m"
+    print(text, file=stream)
+
+
 TERMINAL_EXAMPLES = 3
 
 
 def render_terminal(
-    reports: dict, warnings: list[str], source_checked: bool = True
+    reports: dict,
+    warnings: list[str],
+    source_checked: bool = True,
+    *,
+    mode: str = "full",
 ) -> None:
-    """Print a coloured report. Names and reasons come from PyPI, so escape them."""
-    console = Console()
-    console.print("PipSentry findings (a low score is not proof of safety)")
-    if not source_checked:
-        console.print("Source code was not checked (--no-download).", style="dim")
-    colours = {"high": "red", "medium": "yellow", "low": "green"}
-    if not reports:
-        console.print("No dependencies found.")
+    """Show a few examples per signal. JSON retains all collected evidence."""
+    print("PipSentry findings (a low score is not proof of safety)")
+    if mode == "offline":
+        print("Offline name checks only. Registry and source were not checked.")
+    elif mode == "archive":
+        print("Local archive only. Registry and advisories were not checked.")
+    elif mode == "metadata" or (reports and not source_checked):
+        print(
+            "Source code was not checked (--no-download)."
+            if mode == "metadata"
+            else "Source coverage is incomplete."
+        )
+    if not reports and not warnings:
+        print("No dependencies found.")
+    colors = {"high": 31, "medium": 33, "low": 32}
     for package, report in reports.items():
         rating = report["risk"]
         incomplete = is_incomplete(report["findings"])
-        console.print(
-            Text(
-                safe_terminal(
-                    f"{package}: {rating['score']}/100 ({rating['severity']})"
-                    + (" — INCOMPLETE" if incomplete else "")
-                ),
-                style="yellow" if incomplete else colours[rating["severity"]],
-            )
-        )
+        summary = f"{package}: {rating['score']}/100 ({rating['severity']})"
+        if report.get("version"):
+            summary += f"  version {report['version']}"
+        if incomplete:
+            summary += "  INCOMPLETE"
+        _print(summary, 33 if incomplete else colors[rating["severity"]])
+        if report.get("sha256"):
+            _print(f"  SHA-256  {report['sha256']}")
         shown: dict[str, int] = {}
         for item in report["findings"]:
-            shown[item["check"]] = shown.get(item["check"], 0) + 1
-            if shown[item["check"]] > TERMINAL_EXAMPLES:
+            check = item["check"]
+            shown[check] = shown.get(check, 0) + 1
+            if shown[check] > TERMINAL_EXAMPLES:
                 continue
-            location = f" ({item['file']}:{item['line']})" if item["file"] else ""
-            console.print(
-                Text(safe_terminal(f"  [{item['check']}] {item['reason']}{location}"))
+            location = item["file"] or ""
+            if location and item["line"]:
+                location += f":{item['line']}"
+            _print(
+                f"  [{check}] {item['reason']}" + (f" ({location})" if location else "")
             )
             if item["snippet"]:
-                console.print(Text(safe_terminal(f"    {item['snippet']}")))
+                _print(f"    {item['snippet']}")
         for check, count in shown.items():
             if count > TERMINAL_EXAMPLES:
-                hidden = count - TERMINAL_EXAMPLES
-                # Text, not a plain string: rich would treat [check] as markup.
-                console.print(
-                    Text(f"  ... {hidden} more [{check}] findings (see --json)")
+                _print(
+                    f"  ... {count - TERMINAL_EXAMPLES} more [{check}] findings (see --json)"
                 )
-    error_console = Console(stderr=True)
     for warning in warnings:
-        error_console.print(Text(safe_terminal(f"Warning: {warning}"), style="yellow"))
+        _print(f"Warning: {warning}", 33, error=True)
 
 
 def display_path(path: str) -> str:
@@ -87,16 +111,27 @@ def display_path(path: str) -> str:
         return path
 
 
+# Code scanning shows errors first and notes last.
+_LEVELS = {"high": "error", "medium": "warning", "low": "note"}
+
+
 def _repository_uri(path: str) -> str:
     """GitHub code scanning wants paths relative to the repository root."""
     shown = display_path(path)
-    return shown if not Path(shown).is_absolute() else Path(shown).resolve().as_uri()
+    return (
+        quote(shown, errors="surrogatepass")
+        if not Path(shown).is_absolute()
+        else Path(shown).resolve().as_uri()
+    )
 
 
 def sarif_report(
     reports: dict,
     warnings: list[str],
     origins: dict[str, tuple[str, int]] | None = None,
+    *,
+    source_checked: bool = True,
+    mode: str = "full",
 ) -> dict:
     """Build a SARIF 2.1.0 log for GitHub code scanning.
 
@@ -107,24 +142,33 @@ def sarif_report(
     origins = origins or {}
     results = []
     rule_names = set()
+    locations = {}
     for package, report in reports.items():
         for item in report["findings"]:
             rule = item["check"]
             rule_names.add(rule)
             text = f"{package}: {item['reason']}"
             if item["file"]:
-                text += f" (in source archive: {item['file']}:{item['line']})"
+                line = f":{item['line']}" if item["line"] else ""
+                text += f" (in source archive: {item['file']}{line})"
             result = {
                 "ruleId": rule,
-                "level": "error" if report["risk"]["severity"] == "high" else "warning",
+                "level": _LEVELS[report["risk"]["severity"]],
                 "message": {"text": text},
+                "properties": {
+                    "package": package,
+                    "score": report["risk"]["score"],
+                    **({"version": report["version"]} if "version" in report else {}),
+                },
             }
             if package in origins:
                 path, line = origins[package]
+                if path not in locations:
+                    locations[path] = _repository_uri(path)
                 result["locations"] = [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": _repository_uri(path)},
+                            "artifactLocation": {"uri": locations[path]},
                             "region": {"startLine": line},
                         }
                     }
@@ -139,6 +183,7 @@ def sarif_report(
                 "tool": {
                     "driver": {
                         "name": "PipSentry",
+                        "version": __version__,
                         "rules": [
                             {
                                 "id": name,
@@ -152,6 +197,7 @@ def sarif_report(
                 "invocations": [
                     {
                         "executionSuccessful": not warnings and not incomplete,
+                        "properties": {"source_checked": source_checked, "mode": mode},
                         # Scan problems are tool notifications, not code findings.
                         "toolExecutionNotifications": [
                             {"level": "warning", "message": {"text": warning}}
@@ -165,4 +211,5 @@ def sarif_report(
 
 
 def json_output(value: dict) -> None:
-    print(json.dumps(value, indent=2))
+    json.dump(value, sys.stdout, indent=2)
+    print()

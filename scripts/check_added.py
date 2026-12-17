@@ -5,32 +5,52 @@ is checked out or run.
 """
 
 import argparse
+import io
 import re
 import subprocess
 import tempfile
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
 from pipsentry.cli import inspect_packages
-from pipsentry.extract import extract_pyproject, extract_requirements, is_manifest
+from pipsentry.extract import extract_manifest, is_manifest
+from pipsentry.locks import MAX_LOCK, is_lock
+from pipsentry.models import Target, named_targets
 from pipsentry.pypi_client import PyPIClient
 from pipsentry.report import render_terminal
-from pipsentry.scoring import is_incomplete
+from pipsentry.scoring import should_fail
 
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SNAPSHOT = 20 * 1024 * 1024
 
 
-def git(*args: str) -> bytes:
+def git(*args: str, data: bytes | None = None) -> bytes:
     """Run a git command and return its output. Raises if git fails."""
     return subprocess.run(
-        ["git", *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ["git", *args], input=data, check=True, capture_output=True
     ).stdout
 
 
-def inventory(ref: str) -> tuple[set[str], list[tuple[str, bytes]]]:
+def _copy_blobs(entries: list[tuple[Path, str, int]]) -> None:
+    """Read bounded blobs in one Git process. Never pass untrusted paths to Git."""
+    if not entries:
+        return
+    ids = "".join(f"{oid}\n" for _, oid, _ in entries).encode()
+    stream = io.BytesIO(git("cat-file", "--batch", data=ids))
+    for path, oid, size in entries:
+        if stream.readline() != f"{oid} blob {size}\n".encode():
+            raise ValueError("Unexpected Git blob header")
+        content = stream.read(size)
+        if len(content) != size or stream.read(1) != b"\n":
+            raise ValueError("Truncated Git blob")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+def inventory(ref: str) -> tuple[set[Target], list[tuple[str, bytes]]]:
     """Dependency names declared in the manifests at ``ref``.
 
     Each warning pairs a printable message with a private comparison digest.
@@ -55,9 +75,10 @@ def inventory(ref: str) -> tuple[set[str], list[tuple[str, bytes]]]:
             mode, kind, oid, size = meta.decode().split()
             name = raw_path.decode("utf-8", errors="surrogateescape")
             path = root / name
-            if path.suffix not in (".txt", ".in", ".toml"):
-                continue
             manifest = is_manifest(path)
+            # Requirements and dynamic dependency files may name other .txt or .in files.
+            if not manifest and path.suffix not in (".txt", ".in"):
+                continue
             if (
                 mode not in ("100644", "100755")
                 or kind != "blob"
@@ -68,24 +89,26 @@ def inventory(ref: str) -> tuple[set[str], list[tuple[str, bytes]]]:
                 continue
             (manifests if manifest else includable).append((path, oid, int(size)))
         total = 0
+        selected = []
         for path, oid, size in manifests + includable:
             name = path.relative_to(root).as_posix()
-            if size > MAX_MANIFEST or total + size > MAX_SNAPSHOT:
+            if (
+                size > (MAX_LOCK if is_lock(path) else MAX_MANIFEST)
+                or total + size > MAX_SNAPSHOT
+            ):
                 if is_manifest(path):
                     warnings.append((f"{name}: manifest size limit exceeded", b""))
                 continue
             total += size
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(git("cat-file", "blob", oid))
+            selected.append((path, oid, size))
+        _copy_blobs(selected)
         for path, _, _ in manifests:
             if not path.exists():
                 continue
-            result = (
-                extract_pyproject(path, compare_warnings=True)
-                if path.name == "pyproject.toml"
-                else extract_requirements(path, boundary=root, compare_warnings=True)
+            result = extract_manifest(path, root, compare_warnings=True)
+            packages.update(
+                replace(t, name=canonicalize_name(t.name)) for t in result.declarations
             )
-            packages.update(canonicalize_name(name) for name in result.packages)
             # Show repository paths, not the temporary folder.
             digests = result.warning_digests or {}
             for index, warning in enumerate(result.warnings):
@@ -111,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         before, before_warnings = inventory(args.base)
         after, after_warnings = inventory(args.head)
     except (subprocess.CalledProcessError, OSError, ValueError) as exc:
-        render_terminal({}, [f"Could not compare Git trees: {exc}"])
+        render_terminal({}, [f"Could not compare Git trees ({type(exc).__name__})"])
         return 1
     # Match each old warning once. Different private URLs can have identical
     # public messages, and adding a second copy should still fail review.
@@ -123,12 +146,10 @@ def main(argv: list[str] | None = None) -> int:
             known[key] -= 1
         else:
             new_warnings.append(warning)
-    reports, errors = inspect_packages(after - before, PyPIClient())
+    reports, errors = inspect_packages(named_targets(after - before), PyPIClient())
     warnings = new_warnings + errors
     render_terminal(reports, warnings)
-    incomplete = any(is_incomplete(report["findings"]) for report in reports.values())
-    high = any(report["risk"]["severity"] == "high" for report in reports.values())
-    return int(bool(warnings or incomplete or high))
+    return int(should_fail(reports, warnings, "high"))
 
 
 if __name__ == "__main__":

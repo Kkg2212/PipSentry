@@ -1,6 +1,7 @@
 """Checks that only need PyPI metadata."""
 
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from packaging.utils import canonicalize_name
@@ -44,21 +45,43 @@ def claimed_popular_repo(
     return None
 
 
-def release_dates(data: dict) -> list[datetime]:
-    """Every upload time in the metadata, sorted. Bad entries are skipped."""
-    dates = []
+@dataclass(slots=True)
+class ReleaseHistory:
+    count: int = 0
+    first: datetime | None = None
+    last: datetime | None = None
+    latest_start: datetime | None = None
+    prior_start: datetime | None = None
+
+
+def release_history(data: dict) -> ReleaseHistory:
+    """Find age, last activity and the last two release starts in one pass."""
+    history = ReleaseHistory()
     for files in data.get("releases", {}).values():
+        if not files:
+            continue
+        history.count += 1
+        start = None
         for item in files:
             try:
-                date = datetime.fromisoformat(
-                    item["upload_time_iso_8601"].replace("Z", "+00:00")
-                )
-                dates.append(
-                    date.replace(tzinfo=timezone.utc) if date.tzinfo is None else date
-                )
-            except (KeyError, TypeError, ValueError, AttributeError):
+                date = datetime.fromisoformat(item["upload_time_iso_8601"])
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=UTC)
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
-    return sorted(set(dates))
+            if start is None or date < start:
+                start = date
+            if history.last is None or date > history.last:
+                history.last = date
+        if start is None:
+            continue
+        if history.first is None or start < history.first:
+            history.first = start
+        if history.latest_start is None or start > history.latest_start:
+            history.prior_start, history.latest_start = history.latest_start, start
+        elif history.prior_start is None or start > history.prior_start:
+            history.prior_start = start
+    return history
 
 
 class ExistenceCheck:
@@ -66,9 +89,9 @@ class ExistenceCheck:
 
     def __init__(self, client: PyPIClient, now: datetime | None = None):
         self.client = client
-        self.now = now or datetime.now(timezone.utc)
+        self.now = now or datetime.now(UTC)
 
-    def run(self, package: str) -> list[Finding]:
+    def run(self, package: str, history: ReleaseHistory | None = None) -> list[Finding]:
         """A missing name is the slopsquatting case: nobody has registered it yet."""
         data = self.client.get(package)
         if data is None:
@@ -78,15 +101,15 @@ class ExistenceCheck:
                     f"{package} does not exist on PyPI; verify the name before installing.",
                 )
             ]
-        dates = release_dates(data)
-        if dates and 0 <= (self.now - dates[0]).days < 30:
+        first = (history or release_history(data)).first
+        if first and 0 <= (self.now - first).days < 30:
             return [
                 Finding(
                     "new_package",
-                    f"First observed release was {(self.now - dates[0]).days} days ago.",
+                    f"First observed release was {(self.now - first).days} days ago.",
                 )
             ]
-        if not dates:
+        if first is None:
             return [
                 Finding(
                     "unknown_age",
@@ -106,40 +129,35 @@ class MetadataCheck:
         popular: set[str] | None = None,
     ):
         self.client = client
-        self.now = now or datetime.now(timezone.utc)
+        self.now = now or datetime.now(UTC)
         self.popular = popular_packages() if popular is None else popular
 
-    def run(self, package: str) -> list[Finding]:
+    def run(self, package: str, history: ReleaseHistory | None = None) -> list[Finding]:
         """Returns nothing for a missing package; ExistenceCheck reports that."""
         data = self.client.get(package)
         if data is None:
             return []
         findings = []
-        dates = release_dates(data)
-        releases = sum(bool(items) for items in data.get("releases", {}).values())
+        history = history or release_history(data)
+        releases = history.count
         if releases < 3:
             findings.append(
                 Finding(
                     "few_releases", f"Only {releases} releases with files are visible."
                 )
             )
-        if dates and (self.now - dates[-1]).days > 730:
+        if history.last and (self.now - history.last).days > 730:
             findings.append(
                 Finding(
-                    "stale", f"Last upload was {(self.now - dates[-1]).days} days ago."
+                    "stale",
+                    f"Last upload was {(self.now - history.last).days} days ago.",
                 )
             )
-        # Use each release's first upload, or wheels added a day later would look
-        # like a new release.
-        first_uploads = sorted(
-            min(ds)
-            for entries in data.get("releases", {}).values()
-            if (ds := release_dates({"releases": {"version": entries}}))
-        )
         if (
-            len(first_uploads) >= 2
-            and (first_uploads[-1] - first_uploads[-2]).days > 730
-            and 0 <= (self.now - first_uploads[-1]).days < 90
+            history.prior_start
+            and history.latest_start
+            and (history.latest_start - history.prior_start).days > 730
+            and 0 <= (self.now - history.latest_start).days < 90
         ):
             findings.append(
                 Finding(
@@ -154,8 +172,8 @@ class MetadataCheck:
             try:
                 if (
                     isinstance(url, str)
-                    and urlparse(url).scheme in ("http", "https")
-                    and urlparse(url).hostname
+                    and (parsed := urlparse(url)).scheme in ("http", "https")
+                    and parsed.hostname
                 ):
                     valid_urls.append(url)
             except ValueError:

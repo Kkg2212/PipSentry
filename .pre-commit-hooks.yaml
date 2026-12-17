@@ -4,4 +4,4 @@
   language: python
   pass_filenames: true
   # Must match pipsentry.extract.is_manifest.
-  files: '(^|/)requirements[^/]*\.(txt|in)$|(^|/)requirements/[^/]+\.(txt|in)$|(^|/)pyproject\.toml$'
+  files: '(^|/)requirements[^/]*\.(txt|in)$|(^|/)requirements/[^/]+\.(txt|in)$|(^|/)(?:pyproject\.toml|pylock(?:\.[^/]+)?\.toml|uv\.lock|poetry\.lock)$'

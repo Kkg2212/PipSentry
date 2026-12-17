@@ -15,29 +15,17 @@ medium/high result is a false-positive candidate. Nothing is installed or run.
 """
 
 import argparse
-import json
 from collections import Counter
 from dataclasses import asdict
-from importlib.resources import files
 from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
-from pipsentry.checks.typos import TyposquatCheck, popular_packages
-from pipsentry.scoring import is_incomplete, score_findings
+from pipsentry.checks.typos import TyposquatCheck, popular_packages, ranked_names
+from pipsentry.scoring import INCOMPLETE_SIGNALS, is_incomplete, score_findings
 from pipsentry.static_analysis.analyzer import analyze_pth, analyze_source
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
-
-
-def top_names(count: int) -> list[str]:
-    """Return the first ``count`` names of the bundled popularity snapshot."""
-    data = json.loads(
-        files("pipsentry")
-        .joinpath("data/top-packages.json")
-        .read_text(encoding="utf-8")
-    )
-    return [canonicalize_name(name) for name in data["packages"][:count]]
 
 
 def mutations(name: str) -> dict[str, str]:
@@ -70,17 +58,14 @@ def row(label: str, hits: int, total: int) -> str:
     return f"{label:<40} {hits:>5} / {total:<5} {rate:>7}"
 
 
-def evaluate_typos() -> None:
+def evaluate_typos() -> bool:
     """Print leave-one-out false positives and per-type detection rates."""
-    names = top_names(500)
+    names = ranked_names()[:500]
     popular = popular_packages()
-    flagged = []
-    for name in names:
-        if TyposquatCheck(list(popular - {name})).run(name):
-            flagged.append(name)
+    check = TyposquatCheck()
+    flagged = [name for name in names if check.similar(name)]
     print("Typo check                               Flagged / total    Rate")
     print(row("Top 500 names, leave-one-out (FP)", len(flagged), len(names)))
-    check = TyposquatCheck()
     detected, totals = Counter(), Counter()
     for name in names:
         if len(name) < 5:
@@ -95,12 +80,15 @@ def evaluate_typos() -> None:
         print(row(f"Generated typos: {kind}", detected[kind], totals[kind]))
     print(f"Example leave-one-out flags: {', '.join(flagged[:8]) or 'none'}")
 
+    return bool(totals) and detected == totals
+
 
 def static_score(folder: Path) -> tuple[int, str, list[str]]:
     """Analyse every fixture file in a folder and score its static signals."""
     findings = []
-    for path in sorted(folder.rglob("*")):
-        relative = str(path.relative_to(folder))
+    paths = sorted(folder.rglob("*")) if folder.is_dir() else [folder]
+    for path in paths:
+        relative = path.name if path == folder else path.relative_to(folder).as_posix()
         if path.suffix == ".py":
             findings += analyze_source(path.read_bytes(), relative)
         elif path.suffix == ".pth":
@@ -109,28 +97,32 @@ def static_score(folder: Path) -> tuple[int, str, list[str]]:
     return risk["score"], risk["severity"], sorted({f.check for f in findings})
 
 
-def evaluate_static() -> None:
-    """Print the static score of each synthetic and benign fixture."""
+def evaluate_static() -> bool:
+    """Fail CI on missed synthetic patterns or newly elevated benign fixtures."""
     print()
     print("Static fixtures (static signals only)     Score  Severity  Signals")
-    cases = [("synthetic", p) for p in sorted((FIXTURES / "synthetic").iterdir())]
-    cases += [("benign", p) for p in sorted((FIXTURES / "benign").iterdir())]
-    for label, path in cases:
-        if path.is_file():
-            # The original single-file fixture lives directly in synthetic/.
-            if path.suffix != ".py":
-                continue
-            findings = analyze_source(path.read_bytes(), path.name)
-            risk = score_findings([asdict(f) for f in findings])
-            score, severity = risk["score"], risk["severity"]
-            signals = sorted({f.check for f in findings})
-            name = path.name
-        else:
+    passed = True
+    for label in ("synthetic", "benign"):
+        cases = [
+            p
+            for p in sorted((FIXTURES / label).iterdir())
+            if not p.name.startswith((".", "_")) and (p.is_dir() or p.suffix == ".py")
+        ]
+        if not cases:
+            return False
+        for path in cases:
             score, severity, signals = static_score(path)
-            name = path.name
-        print(
-            f"{label + '/' + name:<40} {score:>5}  {severity:<8}  {', '.join(signals)}"
-        )
+            print(
+                f"{label + '/' + path.name:<40} {score:>5}  {severity:<8}  {', '.join(signals)}"
+            )
+            if label == "synthetic":
+                passed &= severity != "low"
+            elif path.name == "git_version":
+                # Setup tools sometimes run git to read the version.
+                passed &= severity != "high"
+            else:
+                passed &= severity == "low"
+    return passed
 
 
 def evaluate_live(count: int) -> None:
@@ -138,7 +130,7 @@ def evaluate_live(count: int) -> None:
     from pipsentry.cli import inspect_packages
     from pipsentry.pypi_client import PyPIClient
 
-    names = top_names(count)
+    names = ranked_names()[:count]
     client = PyPIClient()
     severities, signals = Counter(), Counter()
     incomplete, flagged, errors, gaps = 0, [], 0, []
@@ -152,7 +144,7 @@ def evaluate_live(count: int) -> None:
             reason = next(
                 f["reason"]
                 for f in report["findings"]
-                if f["check"] in ("incomplete", "unreadable_source")
+                if f["check"] in INCOMPLETE_SIGNALS
             )
             gaps.append(f"{name}: {reason[:100]}")
         signals.update({f["check"] for f in report["findings"]})
@@ -183,15 +175,18 @@ def main() -> None:
         help="also run the full scanner on the top N packages (network)",
     )
     args = parser.parse_args()
-    evaluate_typos()
-    evaluate_static()
-    if args.live:
+    typos_ok = evaluate_typos()
+    if not evaluate_static() or not typos_ok:
+        raise SystemExit("Offline detection regression. Review the results above.")
+    if args.live is not None:
+        if not 1 <= args.live <= len(ranked_names()):
+            parser.error("--live must be between 1 and the snapshot size")
         print()
         evaluate_live(args.live)
     print()
     print(
-        "Synthetic fixtures imitate patterns with harmless payloads; they are not real "
-        "malware, so detection rates are an upper bound, not a real-world estimate."
+        "Generated typos and harmless fixtures test detector behavior. "
+        "Real-world detection rates may differ."
     )
 
 

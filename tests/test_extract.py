@@ -28,8 +28,6 @@ def test_safe_option_names():
         "": "",
     }
     actual = {line: _safe_option_name(line) for line in examples}
-    if all(value == "" for value in actual.values()):
-        pytest.xfail("Exercise pending: identify known pip flags without their values")
     assert actual == examples
 
 
@@ -61,7 +59,9 @@ def test_requirements_continuation_hashes_and_tabs(tmp_path):
     from pipsentry.extract import extract_requirements
 
     path = tmp_path / "requirements.txt"
-    path.write_text("requests==2.32.3 \\\n\t--hash=sha256:abc\nPyYAML\t# comment\n")
+    path.write_text(
+        "requests==2.32.3 \\\n\t--hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nPyYAML\t# comment\n"
+    )
     result = extract_requirements(path)
     assert result.packages == {"requests", "PyYAML"}
     assert not result.warnings
@@ -83,7 +83,9 @@ def test_pyproject_with_byte_order_mark(tmp_path):
 
 def test_line_continuation_keeps_later_line_numbers(tmp_path):
     path = tmp_path / "requirements.txt"
-    path.write_text("numpy==1.0 \\\n    --hash=sha256:aa\n\nsix\nnot ==== valid\n")
+    path.write_text(
+        "numpy==1.0 \\\n    --hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\nsix\nnot ==== valid\n"
+    )
     result = extract_requirements(path)
     assert result.origins["numpy"][1] == 1
     assert result.origins["six"][1] == 4
@@ -115,7 +117,7 @@ def test_pyproject_line_prefers_quoted_requirement(tmp_path):
 def test_namespace_imports_map_to_the_right_project(tmp_path):
     (tmp_path / "app.py").write_text(
         "import google.protobuf\nfrom google.cloud import storage\n"
-        "import google.cloud.storage\nimport azure.identity\nimport yaml.loader\n"
+        "import azure.identity\nimport yaml.loader\n"
     )
     result = extract_source(tmp_path)
     # "google" on PyPI is an unrelated project and must never be inspected.
@@ -125,7 +127,12 @@ def test_namespace_imports_map_to_the_right_project(tmp_path):
         "azure-identity",
         "PyYAML",
     }
-    assert any("cannot tell which PyPI project" in w for w in result.warnings)
+    assert not result.warnings
+    assert result.origins["google-cloud-storage"][1] == 2
+    (tmp_path / "unknown.py").write_text("import google\n")
+    assert any(
+        "cannot tell which PyPI project" in w for w in extract_source(tmp_path).warnings
+    )
 
 
 def test_requirements_include_constraints_and_invalid_lines(tmp_path):
@@ -306,6 +313,12 @@ def test_source_scan_maps_names_and_ignores_nested_local_modules(tmp_path):
         ("requirements-dev.in", True),
         ("requirements/base.txt", True),
         ("sub/pyproject.toml", True),
+        ("sub/pylock.toml", True),
+        ("pylock.dev.toml", True),
+        ("uv.lock", True),
+        ("poetry.lock", True),
+        ("example.lock", False),
+        ("pylockx.toml", False),
         ("docs/notes.txt", False),
         ("LICENSE.txt", False),
     ],
@@ -315,3 +328,241 @@ def test_manifest_names_match_the_pre_commit_pattern(path, expected):
     pattern = re.search(r"files: '(.+)'", hooks).group(1)
     assert is_manifest(Path(path)) is expected
     assert bool(re.search(pattern, path)) is expected
+
+
+def test_unrelated_nested_file_cannot_hide_an_external_import(tmp_path):
+    nested = tmp_path / "fixtures"
+    nested.mkdir()
+    (nested / "requests.py").write_text("")
+    (tmp_path / "main.py").write_text("import requests\n")
+    assert extract_source(tmp_path).packages == {"requests"}
+
+
+def test_toml_locations_skip_comments_and_handle_escaped_markers(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\n# "six"\ndependencies=[\n"six", # "other"\n'
+        '"requests; python_version >= \\"3.11\\"",\n"other"]\n'
+    )
+    result = extract_pyproject(path)
+    assert not result.warnings
+    assert {k: loc[1] for k, loc in result.origins.items()} == {
+        "six": 4,
+        "requests": 5,
+        "other": 6,
+    }
+
+
+@pytest.mark.parametrize(
+    "tool,section",
+    [
+        ("uv", '[[tool.uv.index]]\nurl="https://secret@private.invalid"'),
+        ("uv", '[tool.uv.sources]\ninternal={path="../secret"}'),
+        ("poetry", '[[tool.poetry.source]]\nurl="https://secret@private.invalid"'),
+        ("pdm", '[[tool.pdm.source]]\nurl="https://secret@private.invalid"'),
+    ],
+)
+def test_custom_sources_block_registry_and_keep_credentials_private(
+    tmp_path, tool, section
+):
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[project]\ndependencies=["internal"]\n' + section)
+    result = extract_pyproject(path)
+    [target] = result.declarations
+    assert not target.public
+    [warning] = result.warnings
+    assert tool in warning and "secret" not in warning
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "build-system = 1",
+        "dependency-groups = 1",
+        "[dependency-groups]\ntest = [{include-group='unknown'}]",
+        "[project]\ndynamic=['optional-dependencies']",
+    ],
+)
+def test_unsupported_dependency_tables_raise_warnings(tmp_path, content):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(content)
+    assert extract_pyproject(path).warnings
+
+
+def test_tool_configuration_alone_is_not_a_warning(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[build-system]\nrequires = ["setuptools>=61"]\n\n[tool.black]\nline-length = 88\n'
+    )
+    result = extract_pyproject(path)
+    assert not result.warnings
+    assert {t.name for t in result.declarations} == {"setuptools"}
+
+
+def test_poetry_tables_translate_to_pep_440(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        """[tool.poetry.dependencies]
+python = "^3.11"
+requests = "^2.31"
+"Django" = { version = "~4.2", extras = ["argon2"] }
+numpy = [{ version = "^1.26", python = "<3.12" }, { version = "^2", python = ">=3.12" }]
+attrs = ">= 22.1, < 24 || ==25.1.0"
+private-lib = { version = "^0.2.3", source = "internal" }
+leftpad = "*"
+explicit-pypi = { version = "1.0", source = "PyPI" }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "8.3.*"
+zero = "^0.0"
+
+[[tool.poetry.source]]
+name = "internal"
+url = "https://secret@private.invalid/simple"
+priority = "explicit"
+"""
+    )
+    result = extract_pyproject(path)
+    assert not result.warnings
+    found = {
+        (t.name, t.specifier, t.public): line
+        for t, (_, line) in result.declarations.items()
+    }
+    assert found == {
+        ("requests", "<3,>=2.31", True): 3,
+        ("Django", "<4.3,>=4.2", True): 4,
+        ("numpy", "<2,>=1.26", True): 5,
+        ("numpy", "<3,>=2", True): 5,
+        ("attrs", "<24,>=22.1", True): 6,
+        ("attrs", "==25.1.0", True): 6,
+        ("private-lib", "<0.3,>=0.2.3", False): 7,
+        ("leftpad", "", True): 8,
+        ("explicit-pypi", "==1.0", True): 9,
+        ("pytest", "==8.3.*", True): 12,
+        ("zero", "<0.1,>=0.0", True): 13,
+    }
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        'gitdep = { git = "https://secret@private.invalid/repo.git" }',
+        'local = { path = "../secret" }',
+        'bad = "^not.a.version"',
+        'odd = ["^1", 7]',
+    ],
+)
+def test_unsupported_poetry_dependency_is_a_private_warning(tmp_path, dependency):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(f'[tool.poetry.dependencies]\nrequests = "^2"\n{dependency}\n')
+    result = extract_pyproject(path)
+    [warning] = result.warnings
+    assert "verify manually" in warning and "secret" not in warning
+    assert {t.name for t in result.declarations} == {"requests"}
+
+
+def test_non_explicit_poetry_source_blocks_public_lookups(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[tool.poetry.dependencies]\nrequests = "^2"\n'
+        '[[tool.poetry.source]]\nname = "corp"\nurl = "https://corp.invalid/simple"\n'
+    )
+    result = extract_pyproject(path)
+    assert not any(t.public for t in result.declarations)
+    assert "poetry" in result.warnings[0]
+
+
+def test_uv_pdm_and_flit_dependency_lists(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[tool.uv]\ndev-dependencies = ["pytest>=8"]\noverride-dependencies = ["idna==3.10"]\n'
+        '[tool.pdm.dev-dependencies]\nlint = ["ruff"]\n'
+        '[tool.flit.metadata]\nrequires = ["six"]\nrequires-extra = {doc = ["sphinx"]}\n'
+    )
+    result = extract_pyproject(path)
+    assert not result.warnings
+    assert {t.name for t in result.declarations} == {
+        "pytest",
+        "idna",
+        "ruff",
+        "six",
+        "sphinx",
+    }
+
+
+def test_uv_sources_only_restrict_the_named_dependencies(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\ndependencies = ["requests", "internal", "member", "local-lib"]\n'
+        '[tool.uv.sources]\ninternal = { git = "https://token@private.invalid/r" }\n'
+        'member = { workspace = true }\nlocal-lib = { path = "libs/local", editable = true }\n'
+        '[[tool.uv.index]]\nname = "torch"\nurl = "https://download.pytorch.org/whl"\nexplicit = true\n'
+    )
+    result = extract_pyproject(path)
+    assert {t.name: t.public for t in result.declarations} == {
+        "requests": True,
+        "internal": False,
+    }
+    [warning] = result.warnings
+    assert "token" not in warning
+
+
+def test_dynamic_dependencies_follow_requirement_files(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\ndynamic = ["dependencies", "optional-dependencies"]\n'
+        "[tool.setuptools.dynamic]\n"
+        'dependencies = {file = ["requirements.txt"]}\n'
+        'optional-dependencies.test = {file = "requirements-test.txt"}\n'
+    )
+    (tmp_path / "requirements.txt").write_text(
+        "six==1.17.0\n--index-url https://x.invalid\n"
+    )
+    (tmp_path / "requirements-test.txt").write_text("pytest\n")
+    result = extract_pyproject(path, compare_warnings=True)
+    assert {t.name: t.public for t in result.declarations} == {
+        "six": False,
+        "pytest": True,
+    }
+    [warning] = result.warnings
+    assert "--index-url" in warning and "x.invalid" not in warning
+    assert result.warning_digests and 0 in result.warning_digests
+
+
+@pytest.mark.parametrize(
+    "name", ["../outside.txt", "/etc/passwd", "https://x.invalid/r.txt"]
+)
+def test_dynamic_requirement_files_stay_in_the_project(tmp_path, name):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        '[project]\ndynamic = ["dependencies"]\n'
+        f"[tool.hatch.metadata.hooks.requirements_txt]\nfiles = [{name!r}]\n"
+    )
+    result = extract_pyproject(path)
+    assert not result.declarations
+    assert result.warnings and "x.invalid" not in result.warnings[0]
+
+
+def test_harmless_pip_options_are_accepted(tmp_path):
+    path = tmp_path / "requirements.txt"
+    path.write_text(
+        "--require-hashes\n--only-binary :all:\n--no-binary=pkg\n--prefer-binary\nsix\n"
+        "--pre\n"
+    )
+    result = extract_requirements(path)
+    assert {t.name for t in result.declarations} == {"six"}
+    # --pre changes which release pip picks, so it still needs a warning.
+    [warning] = result.warnings
+    assert "unsupported pip option" in warning
+
+
+def test_private_and_compiled_imports_are_not_project_names(tmp_path):
+    (tmp_path / "app.py").write_text(
+        "import _cffi_backend\nimport _speedups\nimport fastmath\n"
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from _typeshed import X\n"
+    )
+    (tmp_path / "_speedups.c").write_text("")
+    (tmp_path / "fastmath.cpython-313-darwin.so").write_bytes(b"")
+    result = extract_source(tmp_path)
+    assert not result.warnings
+    assert result.packages == {"cffi"}

@@ -108,7 +108,7 @@ def test_static_download_checks_digest_and_never_executes(tmp_path):
     from pipsentry.static_analysis.analyzer import StaticAnalysisCheck
 
     buffer = io.BytesIO()
-    payload = b'exec("raise Exception()")\n'
+    payload = b"exec(code)\n"
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         member = tarfile.TarInfo("package/setup.py")
         member.size = len(payload)
@@ -145,7 +145,7 @@ def test_static_download_checks_digest_and_never_executes(tmp_path):
     check = StaticAnalysisCheck(Client(data), Session())
     assert {"install_hook", "dynamic_exec"} <= {f.check for f in check.run("example")}
     entry["digests"]["sha256"] = "0" * 64
-    assert check.run("example")[0].check == "incomplete"
+    assert check.run("example")[0].check == "hash_mismatch"
 
 
 def test_static_rejects_untrusted_download_host():
@@ -451,8 +451,8 @@ def test_tar_links_are_not_read(tmp_path):
         member.type = tarfile.SYMTYPE
         member.linkname = "/etc/passwd"
         tar.addfile(member)
-    # The link is skipped, so there's nothing left to read.
-    assert [f.check for f in analyzer.analyze_tar(path)] == ["no_python_code"]
+    # The link is never followed, but a source path that is a link is reported.
+    assert [f.check for f in analyzer.analyze_tar(path)] == ["linked_source"]
 
 
 def wheel_bytes(files: dict[str, bytes]) -> bytes:
@@ -621,9 +621,8 @@ def test_oversized_wheel_is_only_tried_when_there_is_no_sdist():
     }
     assert analyzer.pick_archives([sdist, huge]) == [sdist]
     assert analyzer.pick_archives([huge]) == [huge]
-    assert (
-        analyzer.pick_archives([{"packagetype": "sdist", "filename": "p-1.zip"}]) == []
-    )
+    zipped = {"packagetype": "sdist", "filename": "p-1.zip"}
+    assert analyzer.pick_archives([zipped]) == [zipped]
 
 
 def test_check_downloads_and_inspects_both_sdist_and_wheel():

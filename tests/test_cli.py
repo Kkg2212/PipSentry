@@ -50,6 +50,7 @@ def test_scan_requirements_json(tmp_path, capsys, monkeypatch):
         },
         "warnings": [],
         "source_checked": True,
+        "mode": "full",
     }
 
 
@@ -91,7 +92,12 @@ def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
         tar.addfile(member, io.BytesIO(source))
     content = buffer.getvalue()
     metadata = {
-        "info": {"home_page": "https://example.org"},
+        "info": {
+            "home_page": "https://example.org",
+            "name": "requests",
+            "version": "1",
+        },
+        "vulnerabilities": [],
         "releases": {"1": [{"upload_time_iso_8601": "2020-01-01T00:00:00Z"}]},
         "urls": [
             {
@@ -192,6 +198,7 @@ def test_invalid_name_is_json_error_not_crash(capsys):
             "https://user:fake-password@example.invalid",
         ],
         ["check", "requests", "--token", "fake-password"],
+        ["check", "requests", "--fail-on", "fake-password"],
         ["check", "requests", "--json=https://user:fake-password@example.invalid"],
         ["https://user:fake-password@example.invalid"],
     ],
@@ -272,7 +279,12 @@ class Registry:
 
     def get(self, package):
         return {
-            "info": {"home_page": "https://example.org"},
+            "info": {
+                "home_page": "https://example.org",
+                "name": package,
+                "version": "22",
+            },
+            "vulnerabilities": [],
             "releases": {
                 v: [{"upload_time_iso_8601": f"20{v}-01-01T00:00:00Z"}]
                 for v in ("20", "21", "22")
@@ -286,7 +298,7 @@ def test_no_download_never_runs_static_analysis(monkeypatch):
         def __init__(self, client):
             pass
 
-        def run(self, package):
+        def run(self, package, files=None):
             raise AssertionError("archives must not be downloaded")
 
     monkeypatch.setattr("pipsentry.cli.StaticAnalysisCheck", Forbidden)
@@ -319,3 +331,60 @@ def test_version_flag(capsys):
         main(["--version"])
     assert stop.value.code == 0
     assert capsys.readouterr().out.strip() == f"pipsentry {__version__}"
+
+
+def test_offline_is_name_only_and_never_opens_registry(monkeypatch, capsys):
+    monkeypatch.setattr(
+        "pipsentry.cli.PyPIClient", lambda: pytest.fail("registry used")
+    )
+    assert (
+        main(["check", "reqeusts==1.0", "--offline", "--fail-on", "medium", "--json"])
+        == 1
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["mode"] == "offline" and report["source_checked"] is False
+    assert [f["check"] for f in report["packages"]["reqeusts"]["findings"]] == [
+        "typosquat"
+    ]
+    assert main(["check", "reqeusts", "--offline", "--fail-on-high"]) == 0
+
+
+def test_local_archive_hash_verification_precedes_analysis(
+    tmp_path, monkeypatch, capsys
+):
+    import zipfile
+
+    path = tmp_path / "local.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("demo/__init__.py", "import os\nos.getenv('KEY')\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        "pipsentry.cli.PyPIClient", lambda: pytest.fail("registry used")
+    )
+    assert main(["scan", str(path), "--json", "--sha256", digest.upper()]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["mode"] == "archive" and data["source_checked"]
+    report = data["packages"]["local.whl"]
+    assert report["sha256"] == digest
+    assert "env_access" in {f["check"] for f in report["findings"]}
+    monkeypatch.setattr(
+        "pipsentry.static_analysis.analyzer.inspect_archive",
+        lambda *args: pytest.fail("unverified archive read"),
+    )
+    assert main(["scan", str(path), "--sha256", "0" * 64, "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result["source_checked"]
+    assert result["packages"]["local.whl"]["findings"][0]["check"] == "hash_mismatch"
+
+
+def test_local_archive_refuses_links_and_bad_hash_arguments(tmp_path, capsys):
+    real = tmp_path / "source.tar.gz"
+    real.write_bytes(b"invalid")
+    link = tmp_path / "link.tar.gz"
+    link.symlink_to(real)
+    assert main(["scan", str(link), "--offline", "--sarif"]) == 1
+    run = json.loads(capsys.readouterr().out)["runs"][0]
+    assert not run["invocations"][0]["executionSuccessful"]
+    assert run["invocations"][0]["properties"]["mode"] == "archive"
+    with pytest.raises(SystemExit, match="2"):
+        main(["scan", str(real), "--sha256", "invalid"])

@@ -1,7 +1,7 @@
 """Checks based on PyPI metadata: existence, age, history and repository links."""
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pipsentry.checks.registry import (
@@ -31,7 +31,7 @@ def test_missing_and_new_package():
         "info": {},
         "releases": {"1": [{"upload_time_iso_8601": "2025-01-01T00:00:00Z"}]},
     }
-    now = datetime(2025, 1, 10, tzinfo=timezone.utc)
+    now = datetime(2025, 1, 10, tzinfo=UTC)
     assert ExistenceCheck(Client(data), now).run("example")[0].check == "new_package"
     assert {f.check for f in MetadataCheck(Client(data), now).run("example")} == {
         "few_releases",
@@ -53,9 +53,7 @@ def test_release_gap_uses_releases_not_multiple_wheels():
                 },
             }
 
-    found = MetadataCheck(Client(), datetime(2025, 1, 2, tzinfo=timezone.utc)).run(
-        "fixture"
-    )
+    found = MetadataCheck(Client(), datetime(2025, 1, 2, tzinfo=UTC)).run("fixture")
     assert "release_gap" in {f.check for f in found}
 
 
@@ -82,7 +80,7 @@ def test_metadata_check_reports_repo_mismatch():
                 "releases": {},
             }
 
-    check = MetadataCheck(Client(), datetime(2026, 1, 1, tzinfo=timezone.utc), POPULAR)
+    check = MetadataCheck(Client(), datetime(2026, 1, 1, tzinfo=UTC), POPULAR)
     assert "repo_mismatch" in {f.check for f in check.run("reqeusts")}
 
 
@@ -132,9 +130,9 @@ def test_recorded_pypi_response_for_six():
         def get(self, name):
             return data
 
-    now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 5, tzinfo=UTC)
     assert ExistenceCheck(Recorded(), now).run("six") == []
     # six 1.17.0 was uploaded 2024-12-04: mature, linked, not stale yet.
     assert MetadataCheck(Recorded(), now).run("six") == []
-    later = datetime(2027, 6, 1, tzinfo=timezone.utc)
+    later = datetime(2027, 6, 1, tzinfo=UTC)
     assert {f.check for f in MetadataCheck(Recorded(), later).run("six")} == {"stale"}

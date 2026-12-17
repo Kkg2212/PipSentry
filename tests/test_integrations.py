@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from pipsentry.hooks import main as hook
+from pipsentry.models import Target
 
 
 @pytest.fixture
@@ -47,8 +48,8 @@ def test_git_inventory_resolves_nested_files_and_rejects_escape(
     (tmp_path / "nested.txt").write_text("requests\nPyYAML\n")
     _commit(tmp_path, "head")
     monkeypatch.chdir(tmp_path)
-    assert pr_check.inventory(base) == ({"requests"}, [])
-    assert pr_check.inventory("HEAD") == ({"requests", "pyyaml"}, [])
+    assert pr_check.inventory(base) == ({Target("requests")}, [])
+    assert pr_check.inventory("HEAD") == ({Target("requests"), Target("pyyaml")}, [])
     seen = []
     monkeypatch.setattr(
         pr_check,
@@ -56,7 +57,7 @@ def test_git_inventory_resolves_nested_files_and_rejects_escape(
         lambda packages, client, **_: (seen.append(packages) or {}, []),
     )
     assert pr_check.main([base, "HEAD"]) == 0
-    assert seen == [{"pyyaml"}]
+    assert seen == [{"pyyaml": Target("pyyaml")}]
     assert pr_check.main(["nonexistent-ref", "HEAD"]) == 1
     (tmp_path / "nested.txt").write_text("-r /etc/passwd\n")
     _commit(tmp_path, "escape")
@@ -138,4 +139,76 @@ def test_large_unrelated_text_file_does_not_fail_inventory(
     head = _commit(tmp_path, "head")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pr_check, "MAX_MANIFEST", 1024)
-    assert pr_check.inventory(head) == ({"requests"}, [])
+    assert pr_check.inventory(head) == ({Target("requests")}, [])
+
+
+@pytest.mark.parametrize("filename", ["requirements.txt", "uv.lock", "pyproject.toml"])
+def test_pr_checks_version_only_change(tmp_path, monkeypatch, pr_check, filename):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    template = {
+        "requirements.txt": "example==VERSION\n",
+        "uv.lock": '[[package]]\nname="example"\nversion="VERSION"\nsource={registry="https://pypi.org/simple"}\n',
+        "pyproject.toml": '[project]\ndependencies=["example==VERSION"]\n',
+    }[filename]
+    path = tmp_path / filename
+    path.write_text(template.replace("VERSION", "1.0"))
+    base = _commit(tmp_path, "base")
+    path.write_text(template.replace("VERSION", "2.0"))
+    head = _commit(tmp_path, "head")
+    monkeypatch.chdir(tmp_path)
+    seen = []
+    monkeypatch.setattr(
+        pr_check,
+        "inspect_packages",
+        lambda targets, client: (seen.extend(targets.values()) or {}, []),
+    )
+    assert pr_check.main([base, head]) == 0
+    assert seen == [Target("example", "==2.0")]
+
+
+@pytest.mark.parametrize("options", [["--fail-on", "medium"], ["--fail-on=medium"]])
+def test_hook_preserves_threshold_and_protects_path_arguments(monkeypatch, options):
+    calls = []
+    monkeypatch.setattr("pipsentry.hooks.scan", lambda args: calls.append(args) or 0)
+    assert hook([*options, "-nested/requirements.txt", "uv.lock"]) == 0
+    assert calls == [
+        ["scan", "./-nested/requirements.txt", *options],
+        ["scan", "uv.lock", *options],
+    ]
+
+
+@pytest.mark.parametrize("stream", [b"", b"xyz blob 2\nhi\n", b"abc blob 2\nh\n"])
+def test_pr_batch_checks_headers_and_lengths(pr_check, tmp_path, monkeypatch, stream):
+    monkeypatch.setattr(pr_check, "git", lambda *a, **kw: stream)
+    with pytest.raises(ValueError):
+        pr_check._copy_blobs([(tmp_path / "abc", "abc", 2)])
+
+
+def test_pr_checks_hash_only_changes_and_batches_git_reads(
+    tmp_path, monkeypatch, pr_check
+):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    path = tmp_path / "requirements.txt"
+    template = "example==1 --hash=sha256:"
+    path.write_text(template + "a" * 64)
+    (tmp_path / "requirements-dev.txt").write_text("requests\n")
+    base = _commit(tmp_path, "base")
+    path.write_text(template + "b" * 64)
+    head = _commit(tmp_path, "head")
+    monkeypatch.chdir(tmp_path)
+    seen, calls = [], []
+    git = pr_check.git
+
+    def count(*args, **kwargs):
+        calls.append(args)
+        return git(*args, **kwargs)
+
+    monkeypatch.setattr(pr_check, "git", count)
+    monkeypatch.setattr(
+        pr_check,
+        "inspect_packages",
+        lambda targets, client: (seen.extend(targets.values()) or {}, []),
+    )
+    assert pr_check.main([base, head]) == 0
+    assert seen == [Target("example", "==1", frozenset(["b" * 64]))]
+    assert calls.count(("cat-file", "--batch")) == 2

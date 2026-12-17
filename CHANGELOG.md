@@ -2,6 +2,48 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [semantic versioning](https://semver.org/).
 
+## 0.2.0 (unreleased)
+
+### Added
+
+- Run `pipsentry audit [folder]` for a read-only, offline project audit with OS verification, terminal or JSON output and explicit coverage gaps.
+- Check local imports, scripts, executable headers, permissions, hidden paths, startup folders and credential files. Compare local distributions with declared hashes.
+- Scan pinned releases, ranges, uv, Poetry and pylock lockfiles, including SHA-256 checks, yanked status and PyPI advisories.
+- Inspect local archives offline and isolate archive parsing in a resource-limited subprocess.
+- Detect startup execution, environment transfers, decoded execution, unsafe paths and in-tree build backends.
+- Add `--offline`, `--no-cache`, `--no-snippets`, `--strict` and configurable risk thresholds.
+- Check changed versions and hashes in pull requests. Report scan coverage in JSON and SARIF.
+- Detect network and process calls that run when a package module is imported (`import_execution`).
+- Detect `exec` of downloaded data and download-and-run shell commands (`remote_execution`, `shell_download`).
+- Follow decoded and downloaded values through assignments, and detect environment transfers in any file.
+- Treat Hatch, PDM and Poetry build hooks and in-tree backend modules as build scripts.
+- Read Poetry dependency tables, PDM, uv and Flit dependency lists, and dynamic dependencies from requirements files.
+
+### Changed
+
+- Reduce cache size, typo lookup time and runtime dependencies. Avoid echoing malformed private requirements.
+- Parse `exec` of a string literal as code instead of treating it as a payload. coverage's startup hook drops from high to medium.
+- Index each syntax tree in one pass. Static analysis is faster than before despite the added checks.
+- Report low-risk SARIF results as notes, medium as warnings and high as errors.
+
+### Fixed
+
+- Report incomplete coverage for linked sources in strict, JSON and SARIF scans. Detect case variants of startup modules and hooks.
+- Reject linked requirements includes and network-share paths before opening them.
+- uv and pylock workspace members and Poetry directory dependencies no longer fail lockfile scans.
+- A uv source now restricts only the dependencies it names, instead of every public lookup.
+- `pyproject.toml` files that only configure tools no longer fail with a warning.
+- Source scans skip private imports such as `_typeshed` instead of failing on invalid names.
+- `--require-hashes`, `--only-binary`, `--no-binary` and `--prefer-binary` no longer fail requirements scans.
+
+### Security
+
+- Read every member of a multi-member gzip archive, as pip does. Code in a second member was never inspected.
+- Report tar links at source paths. A hard-linked `setup.py` could take its code from an unread file.
+- Classify paths as pip extracts them, so `pkg/./setup.py`, `pkg\setup.py` and `SETUP.PY` are build scripts.
+- Treat `sitecustomize.py` in a wheel's `.data` folders as a startup hook.
+- Load only PipSentry's package in the archive worker, never other installed modules, and pass it no environment variables.
+
 ## [0.1.0] - 2026-12-06
 
 First release.

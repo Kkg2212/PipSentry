@@ -1,1 +1,1 @@
-"""Static source analysis will live here."""
+"""Bounded archive readers and static Python pattern checks."""

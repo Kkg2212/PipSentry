@@ -1,12 +1,13 @@
-"""The Finding record, and the interface every check implements."""
+"""Values shared by the extractors, scanner and reports."""
 
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Protocol
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Finding:
-    """Something worth a look. Evidence, not proof that a package is malicious."""
+    """Evidence for review. Only the signal type changes the score."""
 
     check: str
     reason: str
@@ -15,7 +16,30 @@ class Finding:
     snippet: str | None = None
 
 
-class Check(Protocol):
-    """Anything with a ``run(package)`` method can be added to the scan."""
+@dataclass(frozen=True, slots=True)
+class Target:
+    """One declaration. A project can have different pins for different platforms."""
 
-    def run(self, package: str) -> list[Finding]: ...
+    name: str
+    specifier: str = ""
+    hashes: frozenset[str] = frozenset()
+    public: bool = True
+
+
+def named_targets(targets: Iterable[Target]) -> dict[str, Target]:
+    """Preserve simple report keys, disambiguating multiple pins of the same name."""
+    ordered = sorted(
+        targets, key=lambda t: (t.name, t.specifier, t.public, sorted(t.hashes))
+    )
+    counts = Counter(t.name for t in ordered)
+    result = {}
+    duplicates = Counter()
+    for target in ordered:
+        key = target.name
+        if counts[key] > 1:
+            key += target.specifier
+        duplicates[key] += 1
+        if duplicates[key] > 1:
+            key += f" #{duplicates[key]}"
+        result[key] = target
+    return result

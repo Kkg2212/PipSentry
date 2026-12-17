@@ -2,23 +2,26 @@
 
 import argparse
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
+from packaging.requirements import Requirement
 from packaging.utils import InvalidName
+from packaging.version import Version
 
 from pipsentry import __version__
-from pipsentry.checks.registry import ExistenceCheck, MetadataCheck
+from pipsentry.checks.registry import ExistenceCheck, MetadataCheck, release_history
+from pipsentry.checks.releases import check_release, select_release
 from pipsentry.checks.typos import TyposquatCheck
 from pipsentry.extract import (
     ExtractionResult,
-    extract_pyproject,
-    extract_requirements,
+    extract_manifest,
     extract_source,
 )
-from pipsentry.models import Check, Finding
+from pipsentry.models import Finding, Target, named_targets
 from pipsentry.pypi_client import PyPIClient, PyPIError
 from pipsentry.report import (
     display_path,
@@ -26,8 +29,13 @@ from pipsentry.report import (
     render_terminal,
     sarif_report,
 )
-from pipsentry.scoring import is_incomplete, score_findings
-from pipsentry.static_analysis.analyzer import StaticAnalysisCheck
+from pipsentry.scoring import (
+    PARTIAL_SIGNALS,
+    is_incomplete,
+    score_findings,
+    should_fail,
+)
+from pipsentry.static_analysis.analyzer import StaticAnalysisCheck, analyze_local
 
 logger = logging.getLogger(__name__)
 
@@ -35,58 +43,91 @@ logger = logging.getLogger(__name__)
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse repeats rejected values, even before the scanner starts.
-        if "//" in message or "@" in message:
+        if "//" in message or "@" in message or "invalid choice" in message:
             message = "Invalid arguments. Use --help to see supported options."
         super().error(message)
 
 
 def inspect_packages(
-    packages: set[str], client: PyPIClient, download: bool = True
+    packages: set[str] | dict[str, Target],
+    client: PyPIClient | None,
+    download: bool = True,
 ) -> tuple[dict, list[str]]:
-    """Run every check on each name and collect the results.
-
-    The typo check doesn't need the network, so it runs first and still reports
-    when PyPI is down. Once a registry check fails for a package, the rest would
-    fail the same way, so they're skipped and the package is marked incomplete.
-    With ``download=False`` no archives are fetched and source code isn't read.
-    """
-    offline_check = TyposquatCheck()
-    registry_checks: list[Check] = [ExistenceCheck(client), MetadataCheck(client)]
-    if download:
-        registry_checks.append(StaticAnalysisCheck(client))
+    """Keep typo results even on registry failure. Always scan the selected version."""
+    targets = (
+        packages
+        if isinstance(packages, dict)
+        else {name: Target(name) for name in packages}
+    )
+    typos = TyposquatCheck()
+    if client is not None:
+        existence = ExistenceCheck(client)
+        metadata = MetadataCheck(client)
+        static = StaticAnalysisCheck(client) if download else None
     reports = {}
     errors = []
-    for package in sorted(packages):
-        # Validate before logging or using the input as a report key. InvalidName
-        # repeats the entire argument, which could be an authenticated URL.
+    for label, target in sorted(targets.items()):
+        name = target.name
         try:
-            findings = offline_check.run(package)
+            findings = typos.run(name)
         except InvalidName:
-            errors.append("Invalid package name. Supply a PyPI project name.")
+            errors.append(f"{label}: invalid package name. Supply a PyPI project name.")
             continue
-        logger.info("Inspecting %s", package)
-        for check in registry_checks:
-            try:
-                findings.extend(check.run(package))
-            except PyPIError as exc:
-                errors.append(f"{package}: {exc}")
-                findings.append(Finding("incomplete", f"{type(check).__name__}: {exc}"))
-                break
-        items = [asdict(finding) for finding in findings]
-        reports[package] = {"findings": items, "risk": score_findings(items)}
+        logger.info("Inspecting %s", name)
+        report = {}
+        if target.specifier:
+            report["specifier"] = target.specifier
+        if not target.public and client is not None:
+            findings.append(
+                Finding("incomplete", "Non-default source. Public PyPI lookup skipped.")
+            )
+        if client is None or not target.public:
+            reports[label] = _report(findings, report)
+            continue
+        try:
+            project = client.get(name)
+            if project is None:
+                findings.extend(existence.run(name))
+            else:
+                history = release_history(project)
+                findings.extend(existence.run(name, history))
+                findings.extend(metadata.run(name, history))
+                release = select_release(project, target, client)
+                if release is None:
+                    findings.append(
+                        Finding(
+                            "missing_release",
+                            f"No PyPI release matches {name}{target.specifier}.",
+                        )
+                    )
+                else:
+                    version = release["info"].get("version")
+                    if version:
+                        report["version"] = version
+                    signals, files = check_release(target, release)
+                    findings.extend(signals)
+                    if static:
+                        findings.extend(static.run(name, files))
+        except PyPIError as exc:
+            errors.append(f"{label}: {exc}")
+            findings.append(Finding("incomplete", str(exc)))
+        reports[label] = _report(findings, report)
     return reports, errors
+
+
+def _report(findings: list[Finding], metadata: dict) -> dict:
+    items = [asdict(f) for f in findings]
+    return {**metadata, "findings": items, "risk": score_findings(items)}
 
 
 def extract(path: Path) -> ExtractionResult:
     """Pick an extractor based on what kind of path this is."""
     if path.is_dir() or path.suffix == ".py":
         return extract_source(path)
-    if path.name == "pyproject.toml":
-        return extract_pyproject(path)
     # ``-r ../common.txt`` is fine inside the project you're in, but not outside it.
     cwd = Path.cwd().resolve()
     boundary = cwd if path.resolve().is_relative_to(cwd) else path.parent
-    return extract_requirements(path, boundary=boundary)
+    return extract_manifest(path, boundary=boundary)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -99,22 +140,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    audit = commands.add_parser(
+        "audit", help="Authenticate and audit a local folder offline"
+    )
+    audit.add_argument(
+        "folder",
+        nargs="?",
+        default=".",
+        help="Folder to review (default: current directory)",
+    )
+    audit.add_argument(
+        "--json", action="store_true", help="Print the complete audit as JSON"
+    )
     scan = commands.add_parser(
         "scan", help="Inspect dependencies from a file or directory"
     )
     scan.add_argument(
-        "path", help="Requirements file, pyproject.toml or source directory"
+        "path", help="Manifest, lockfile, source tree, .tar.gz, .zip or .whl"
+    )
+    scan.add_argument(
+        "--sha256", metavar="HEX", help="Verify a local archive before analysis"
     )
     check = commands.add_parser("check", help="Inspect a single package")
-    check.add_argument("package", help="PyPI package name")
+    check.add_argument(
+        "package", help="PyPI name or quoted requirement, e.g. requests==2.32.3"
+    )
     for command in (scan, check):
         output = command.add_mutually_exclusive_group()
         output.add_argument("--json", action="store_true", help="Output JSON")
         output.add_argument("--sarif", action="store_true", help="Output SARIF")
-        command.add_argument(
+        gate = command.add_mutually_exclusive_group()
+        gate.add_argument(
+            "--fail-on",
+            choices=("medium", "high"),
+            help="Fail at or above this risk level",
+        )
+        gate.add_argument(
             "--fail-on-high",
-            action="store_true",
+            dest="fail_on",
+            action="store_const",
+            const="high",
             help="Return exit code 1 for high-risk findings",
+        )
+        command.add_argument(
+            "--offline",
+            action="store_true",
+            help="No network or registry cache. Check names only, or analyze a local archive.",
+        )
+        command.add_argument(
+            "--no-cache", action="store_true", help="Bypass the metadata disk cache"
+        )
+        command.add_argument(
+            "--no-snippets",
+            action="store_true",
+            help="Omit source excerpts from reports",
+        )
+        command.add_argument(
+            "--strict",
+            action="store_true",
+            help="Require source coverage, including otherwise tolerated gaps",
         )
         command.add_argument(
             "--no-download",
@@ -128,24 +212,86 @@ def main(argv: Sequence[str] | None = None) -> int:
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         parser.error("Unrecognized arguments. Use --help to see supported options.")
+    if args.command == "audit":
+        from pipsentry.audit import run
+
+        return run(Path(args.folder), args.json)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
     )
     warnings: list[str] = []
     origins: dict[str, tuple[str, int]] = {}
+    local = None
     if args.command == "check":
-        packages = {args.package}
+        try:
+            req = Requirement(args.package)
+            if req.url or req.marker:
+                raise ValueError
+            for clause in req.specifier:
+                if clause.operator == "===":
+                    Version(clause.version)
+            packages = {req.name: Target(req.name, str(req.specifier))}
+        except (ValueError, RecursionError):
+            packages = {}
+            warnings.append(
+                "Invalid requirement. Supply a PyPI name and optional version specifier."
+            )
     else:
         path = Path(args.path)
         if "://" in args.path or not path.exists():
             parser.exit(2, "PipSentry: scan requires an existing local path.\n")
-        result = extract(path)
-        packages, warnings, origins = result.packages, result.warnings, result.origins
-    reports, errors = inspect_packages(packages, PyPIClient(), download=args.download)
-    warnings.extend(errors)
+        if not path.is_dir() and path.name.endswith((".tar.gz", ".whl", ".zip")):
+            local = path
+            if args.sha256 is not None and not re.fullmatch(
+                "[a-fA-F0-9]{64}", args.sha256
+            ):
+                parser.error("--sha256 requires 64 hexadecimal characters")
+        else:
+            if args.sha256 is not None:
+                parser.error("--sha256 requires a local package archive")
+            result = extract(path)
+            packages = named_targets(result.declarations)
+            warnings = result.warnings
+            origins = {key: result.declarations[t] for key, t in packages.items()}
+    if local is not None:
+        mode = "archive"
+        findings, digest = analyze_local(local, args.sha256)
+        reports = {local.name: _report(findings, {"sha256": digest})}
+        origins[local.name] = (str(local), 1)
+    else:
+        mode = "offline" if args.offline else ("full" if args.download else "metadata")
+        if args.strict and mode != "full":
+            parser.error("--strict requires archive analysis")
+        client = None
+        if not args.offline:
+            client = PyPIClient(ttl=0) if args.no_cache else PyPIClient()
+        reports, errors = inspect_packages(
+            packages, client, download=args.download and not args.offline
+        )
+        warnings.extend(errors)
+
+    source_checked = mode in {"full", "archive"} and bool(reports) and not warnings
+    gaps = PARTIAL_SIGNALS | {"missing", "missing_release"}
+    for name, report in reports.items():
+        items = report["findings"]
+        if args.no_snippets:
+            for item in items:
+                item["snippet"] = None
+        if is_incomplete(items):
+            source_checked = False
+        elif any(f["check"] in gaps for f in items):
+            source_checked = False
+            if args.strict:
+                warnings.append(
+                    f"{name}: source coverage required by --strict is unavailable"
+                )
     if args.sarif:
-        json_output(sarif_report(reports, warnings, origins))
+        json_output(
+            sarif_report(
+                reports, warnings, origins, source_checked=source_checked, mode=mode
+            )
+        )
     elif args.json:
         for name, report in reports.items():
             if name in origins:
@@ -155,11 +301,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             {
                 "packages": reports,
                 "warnings": warnings,
-                "source_checked": args.download,
+                "source_checked": source_checked,
+                "mode": mode,
             }
         )
     else:
-        render_terminal(reports, warnings, source_checked=args.download)
-    incomplete = any(is_incomplete(report["findings"]) for report in reports.values())
-    high = any(report["risk"]["severity"] == "high" for report in reports.values())
-    return 1 if warnings or incomplete or (args.fail_on_high and high) else 0
+        render_terminal(reports, warnings, source_checked=source_checked, mode=mode)
+    return int(should_fail(reports, warnings, args.fail_on))
