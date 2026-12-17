@@ -578,10 +578,12 @@ def run(path: Path, as_json: bool) -> int:
     else:
         print("PipSentry • Local audit of " + safe_terminal(root.name or "."))
         print(
-            f"{s['files']} files in {s['directories']} folders • {s['python']} Python files • {s['archives']} archives • {s['dependencies']} dependencies"
+            f"Files {s['files']} • Folders {s['directories']} • Python {s['python']} • "
+            f"Scripts {s['scripts']} • Archives {s['archives']} • Dependencies {s['dependencies']}"
         )
         print(
-            f"{s['high']} high • {s['medium']} medium • {s['low']} low • {s['gaps']} coverage gaps • {s['omitted']} omitted"
+            f"High {s['high']} • Medium {s['medium']} • Low {s['low']} • "
+            f"Coverage gaps {s['gaps']} • Omitted {s['omitted']}"
         )
         for item in report["findings"]:
             location = item["path"] + (f":{item['line']}" if item["line"] else "")

@@ -8,7 +8,7 @@ With [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html), run these com
 
 ```sh
 pipx ensurepath
-pipx install git+https://github.com/krishnav2007/pipsentry.git
+pipx install git+https://github.com/krishnav2007/PipSentry.git
 ```
 
 Reopen the terminal if needed. The command works outside virtual environments.

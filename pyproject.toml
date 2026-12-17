@@ -32,9 +32,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/krishnav2007/pipsentry"
-Issues = "https://github.com/krishnav2007/pipsentry/issues"
-Changelog = "https://github.com/krishnav2007/pipsentry/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/krishnav2007/PipSentry"
+Issues = "https://github.com/krishnav2007/PipSentry/issues"
+Changelog = "https://github.com/krishnav2007/PipSentry/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest==9.2.0", "ruff==0.17.7"]

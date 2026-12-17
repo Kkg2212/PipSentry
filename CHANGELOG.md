@@ -72,4 +72,4 @@ First release.
 - Name resolution and findings are bounded, so a crafted file can't stall or flood the scanner.
 - Control characters and bidi overrides from PyPI are escaped in terminal output.
 
-[0.1.0]: https://github.com/krishnav2007/pipsentry/releases/tag/v0.1.0
+[0.1.0]: https://github.com/krishnav2007/PipSentry/releases/tag/v0.1.0
