@@ -39,7 +39,14 @@ def _print(text: str, color: int = 0, *, error: bool = False) -> None:
         and (stream.isatty() or os.getenv("FORCE_COLOR"))
     ):
         text = f"\033[{color}m{text}\033[0m"
-    print(text, file=stream)
+    try:
+        print(text, file=stream)
+    except UnicodeEncodeError:
+        # Redirected Windows output may use a legacy code page.
+        print(
+            text.encode(stream.encoding, "backslashreplace").decode(stream.encoding),
+            file=stream,
+        )
 
 
 _AUDIT_LABELS = {
@@ -77,26 +84,26 @@ def _audit_label(item: dict) -> str:
     return _AUDIT_LABELS.get(check, check.replace("_", " ").capitalize())
 
 
-def render_audit(report: dict) -> None:
+def render_audit(report: dict, *, details: bool = False) -> None:
     """Show high-risk locations and count other findings by severity and check."""
     s = report["summary"]
     _print("PipSentry • Local audit of " + report["scope"])
-    print(
+    _print(
         f"Files {s['files']} • Folders {s['directories']} • Python {s['python']} • "
         f"Scripts {s['scripts']} • Archives {s['archives']} • Dependencies {s['dependencies']}"
     )
-    print(
+    _print(
         f"High {s['high']} • Medium {s['medium']} • Low {s['low']} • "
         f"Coverage gaps {s['gaps']} • Omitted {s['omitted']}"
     )
     groups = {"medium": Counter(), "low": Counter()}
-    if s["high"]:
+    if s["high"] or (details and report["findings"]):
         print()
     for item in report["findings"]:
         level = item["severity"]
-        if level == "high":
+        if details or level == "high":
             location = item["path"] + (f":{item['line']}" if item["line"] else "")
-            _print(f"[HIGH] {location}  {item['check']} — {item['reason']}")
+            _print(f"[{level.upper()}] {location}  {item['check']} — {item['reason']}")
         else:
             groups[level][_audit_label(item)] += 1
 
@@ -108,7 +115,7 @@ def render_audit(report: dict) -> None:
             ):
                 _print(f"  {count:>5} × {label}")
     if any(groups.values()):
-        print("\nRun the audit with --json for all recorded paths and reasons.")
+        print("\nUse --details or --json for all recorded paths and reasons.")
     print("Offline static checks only. No live advisories or native-code analysis.")
 
 

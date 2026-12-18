@@ -133,8 +133,8 @@ def extract(path: Path) -> ExtractionResult:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return the exit code (see the README for what each means)."""
     parser = _ArgumentParser(
-        prog="pipsentry",
-        description="Check Python dependencies for supply-chain risk before installing them.",
+        prog="sentry",
+        description="Review Python projects and dependency changes before you install.",
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
@@ -154,10 +154,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=".",
         help="Folder to review (default: current directory)",
     )
-    audit.add_argument(
+    audit_output = audit.add_mutually_exclusive_group()
+    audit_output.add_argument(
+        "--details",
+        action="store_true",
+        help="Show every recorded finding with its location",
+    )
+    audit_output.add_argument(
         "--json",
         action="store_true",
         help="Include all recorded paths and reasons in JSON",
+    )
+    audit.add_argument(
+        "--html",
+        type=Path,
+        metavar="FILE",
+        help="Also create a searchable offline HTML report (new file only)",
+    )
+    audit.add_argument(
+        "--fail-on",
+        choices=("medium", "high"),
+        default="high",
+        help="Fail at or above this risk level (default: high)",
+    )
+    diff = commands.add_parser(
+        "diff",
+        help="Compare two dependency files offline",
+        description="Compare names, version constraints, source types and SHA-256 pins offline.",
+    )
+    diff.add_argument(
+        "before",
+        type=Path,
+        help="Original requirements file, pyproject.toml or lockfile",
+    )
+    diff.add_argument("after", type=Path, help="Updated dependency file")
+    diff.add_argument(
+        "--json", action="store_true", help="Output JSON including full SHA-256 pins"
+    )
+    diff.add_argument(
+        "--fail-on-change", action="store_true", help="Exit 1 if dependencies differ"
     )
     scan = commands.add_parser(
         "scan", help="Inspect dependencies from a file or directory"
@@ -168,9 +203,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     scan.add_argument(
         "--sha256", metavar="HEX", help="Verify a local archive before analysis"
     )
-    check = commands.add_parser("check", help="Inspect a single package")
+    check = commands.add_parser("check", help="Inspect one or more packages")
     check.add_argument(
-        "package", help="PyPI name or quoted requirement, e.g. requests==2.32.3"
+        "package",
+        nargs="+",
+        help="PyPI names or quoted requirements, e.g. requests==2.32.3",
     )
     for command in (scan, check):
         output = command.add_mutually_exclusive_group()
@@ -222,7 +259,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "audit":
         from pipsentry.audit import run
 
-        return run(Path(args.folder), args.json)
+        return run(
+            Path(args.folder),
+            args.json,
+            details=args.details,
+            html=args.html,
+            fail_on=args.fail_on,
+        )
+    if args.command == "diff":
+        from pipsentry.diff import compare
+
+        return compare(args.before, args.after, args.json, args.fail_on_change)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
@@ -231,22 +278,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     origins: dict[str, tuple[str, int]] = {}
     local = None
     if args.command == "check":
-        try:
-            req = Requirement(args.package)
-            if req.url or req.marker:
-                raise ValueError
-            for clause in req.specifier:
-                if clause.operator == "===":
-                    Version(clause.version)
-            packages = {req.name: Target(req.name, str(req.specifier))}
-        except (ValueError, RecursionError):
-            packages = {}
-            warnings.append(
-                "Invalid requirement. Supply a PyPI name and optional version specifier."
-            )
+        result = ExtractionResult()
+        for index, value in enumerate(args.package, 1):
+            try:
+                req = Requirement(value)
+                if req.url or req.marker:
+                    raise ValueError
+                for clause in req.specifier:
+                    if clause.operator == "===":
+                        Version(clause.version)
+                result.add(req.name, "", index, str(req.specifier))
+            except (ValueError, RecursionError):
+                warnings.append(
+                    f"Argument {index}: Invalid requirement. Supply a PyPI name and optional version specifier."
+                )
+        packages = named_targets(result.declarations)
     else:
         path = Path(args.path)
-        if "://" in args.path or not path.exists():
+        if (
+            "://" in args.path
+            or args.path.replace("\\", "/").startswith("//")
+            or not path.exists()
+        ):
             parser.exit(2, "PipSentry: scan requires an existing local path.\n")
         if not path.is_dir() and path.name.endswith((".tar.gz", ".whl", ".zip")):
             local = path

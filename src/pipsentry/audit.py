@@ -1,4 +1,4 @@
-"""Read-only local project audit. No registry client, cache, or report files."""
+"""Read-only local project audit. No registry client or cache. Reports are opt-in."""
 
 import json
 import os
@@ -560,7 +560,14 @@ class _Audit:
         }
 
 
-def run(path: Path, as_json: bool) -> int:
+def run(
+    path: Path,
+    as_json: bool,
+    *,
+    details: bool = False,
+    html: Path | None = None,
+    fail_on: str = "high",
+) -> int:
     from pipsentry.auth import authorize
 
     if not authorize():
@@ -580,10 +587,33 @@ def run(path: Path, as_json: bool) -> int:
     except (OSError, ValueError, RuntimeError):
         print("Choose an existing local directory, not a link.", file=sys.stderr)
         return 2
-    report = _Audit(root).report()
+    try:
+        report = _Audit(root).report()
+    except OSError:
+        print("Could not access the audit directory.", file=sys.stderr)
+        return 2
     s = report["summary"]
     if as_json:
         json_output(report)
     else:
-        render_audit(report)
-    return int(bool(s["high"] or s["gaps"] or s["omitted"]))
+        render_audit(report, details=details)
+    if html is not None:
+        from pipsentry.html_report import write_html
+
+        try:
+            write_html(html, report)
+        except (OSError, ValueError):
+            print(
+                "Could not create report. Choose a new writable local .html file.",
+                file=sys.stderr,
+            )
+            return 2
+        print("HTML report saved.", file=sys.stderr)
+    return int(
+        bool(
+            s["high"]
+            or s["gaps"]
+            or s["omitted"]
+            or (fail_on == "medium" and s["medium"])
+        )
+    )

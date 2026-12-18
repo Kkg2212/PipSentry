@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pipsentry"
 dynamic = ["version"]
-description = "A pre-install supply-chain risk scanner for Python projects"
+description = "Review Python projects and dependency changes before you install"
 requires-python = ">=3.11"
 license = "MIT"
 readme = "README.md"
@@ -40,6 +40,7 @@ Changelog = "https://github.com/krishnav2007/PipSentry/blob/main/CHANGELOG.md"
 dev = ["pytest==9.2.0", "ruff==0.17.7"]
 
 [project.scripts]
+sentry = "pipsentry.cli:main"
 pipsentry = "pipsentry.cli:main"
 pipsentry-pre-commit = "pipsentry.hooks:main"
 

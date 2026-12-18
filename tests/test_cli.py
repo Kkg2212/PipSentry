@@ -330,7 +330,7 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit) as stop:
         main(["--version"])
     assert stop.value.code == 0
-    assert capsys.readouterr().out.strip() == f"pipsentry {__version__}"
+    assert capsys.readouterr().out.strip() == f"sentry {__version__}"
 
 
 def test_offline_is_name_only_and_never_opens_registry(monkeypatch, capsys):
@@ -388,3 +388,16 @@ def test_local_archive_refuses_links_and_bad_hash_arguments(tmp_path, capsys):
     assert run["invocations"][0]["properties"]["mode"] == "archive"
     with pytest.raises(SystemExit, match="2"):
         main(["scan", str(real), "--sha256", "invalid"])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [r"\\example.invalid\share\requirements.txt", "//example.invalid/share/uv.lock"],
+)
+def test_scan_rejects_unc_before_stat(path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "exists", lambda self: pytest.fail("network path probed"))
+    with pytest.raises(SystemExit) as error:
+        main(["scan", path, "--offline"])
+    assert error.value.code == 2

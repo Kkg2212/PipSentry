@@ -2,6 +2,15 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [semantic versioning](https://semver.org/).
 
+## 0.3.0 (unreleased)
+
+- Use `sentry <command>` in Terminal or PowerShell. The `pipsentry` alias remains available.
+- Compare dependency files offline with `sentry diff`, including review notes, JSON and optional failure on changes.
+- Review multiple names and pins in one `sentry check` invocation.
+- Add searchable offline HTML reports, full terminal details and a medium threshold to `sentry audit`.
+- Escape filenames that legacy terminal encodings cannot display and correct Windows paths in pull-request warnings.
+- Run the full test suite and detector evaluation on macOS and Windows in CI.
+
 ## 0.2.0 (unreleased)
 
 ### Added

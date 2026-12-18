@@ -6,6 +6,7 @@ is checked out or run.
 
 import argparse
 import io
+import os
 import re
 import subprocess
 import tempfile
@@ -112,7 +113,7 @@ def inventory(ref: str) -> tuple[set[Target], list[tuple[str, bytes]]]:
             # Show repository paths, not the temporary folder.
             digests = result.warning_digests or {}
             for index, warning in enumerate(result.warnings):
-                message = warning.replace(f"{root}/", "")
+                message = warning.replace(str(root) + os.sep, "")
                 warnings.append((message, digests.get(index, b"")))
     return packages, warnings
 

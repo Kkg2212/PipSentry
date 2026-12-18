@@ -303,3 +303,45 @@ def test_parser_failure_marks_every_pending_source(
     )
     assert main(["audit", str(tmp_path), "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["summary"]["gaps"] == 2
+
+
+@pytest.mark.parametrize(
+    "outcome", [True, False, OSError("unavailable"), KeyboardInterrupt()]
+)
+def test_windows_hello_gates_html_export(tmp_path, monkeypatch, outcome):
+    from pipsentry import windows_hello
+
+    calls = []
+
+    def verify(reason):
+        calls.append(reason)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(auth, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_hello, "verify", verify)
+    report = tmp_path / "report.html"
+    code = main(["audit", str(tmp_path), "--html", str(report)])
+    assert calls == [auth.REASON]
+    assert code == (0 if outcome is True else 3)
+    assert report.exists() == (outcome is True)
+
+
+def test_windows_reparse_point_skipped(tmp_path, authorized, monkeypatch, capsys):
+    import stat
+
+    target = tmp_path / "linked.py"
+    target.touch()
+    monkeypatch.setattr(
+        audit,
+        "_entry_stat",
+        lambda entry: SimpleNamespace(
+            st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ),
+    )
+    monkeypatch.setattr(audit, "_read", lambda *args: pytest.fail("read reparse point"))
+    assert main(["audit", str(tmp_path), "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["summary"]["gaps"] == 1
+    assert result["summary"]["files"] == 0
