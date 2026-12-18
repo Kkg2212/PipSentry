@@ -197,7 +197,12 @@ def test_failed_local_include_reports_the_referring_line(tmp_path):
     path = tmp_path / "requirements.txt"
     path.write_text("# private settings\n-r missing.txt?token=fake-token\n")
     result = extract_requirements(path)
-    assert result.warnings == [f"{path.resolve()}:2: not a regular file"]
+    # Windows rejects '?' before it can report a missing file.
+    [warning] = result.warnings
+    assert warning in {
+        f"{path.resolve()}:2: not a regular file",
+        f"{path.resolve()}:2: could not read file (OSError)",
+    }
     assert result.warning_digests is None
 
 
