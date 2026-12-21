@@ -12,7 +12,7 @@ Install Python 3.11+ and Git. With [pipx](https://pipx.pypa.io/stable/how-to/ins
 
 ```sh
 pipx ensurepath
-pipx install git+https://github.com/krishnav2007/PipSentry.git
+pipx install git+https://github.com/Kkg2212/PipSentry.git
 ```
 
 Reopen the terminal if needed. Verify with `sentry --version` and `sentry --help`.
