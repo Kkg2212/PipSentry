@@ -1,93 +1,61 @@
-# Scanner behavior and limits
+# Limits
 
-## Choosing a project and release
+## What it cannot see
 
-PipSentry canonicalizes names and retains the first spelling and source line
-for each distinct target. It checks near matches against a [ranked snapshot](../data/README.md).
-Single edits and adjacent swaps on a target of four or more characters preserve
-at least one end of the name. Indexing by length and those characters reduces
-the comparisons. Separate checks cover confusing characters and added words.
-A similar spelling can also belong to a legitimate package.
+See the [threat model](THREAT_MODEL.md#out-of-reach). The most important gap is compiled
+code: extension modules are listed as `native_code` and are not analysed.
 
-For PyPI requirements, a pin selects that version. A range selects the newest
-matching release with files, excluding fully yanked releases. A bare name uses
-PyPI’s current release. Project history supplies age, activity and release gaps.
-Advisories come from the [selected release](https://docs.pypi.org/api/json/#known-vulnerabilities).
-Overlapping advisory IDs are grouped and withdrawn entries are ignored. Fix
-versions are advisory data. Check compatibility and rescan before upgrading.
+These cases give INCOMPLETE rather than a guess:
 
-`pyproject.toml` also supplies Poetry tables (`^`, `~`, wildcards and `||`
-become PEP 440 ranges, one per branch), PDM, uv and Flit lists, and dynamic
-dependencies read from requirements files by setuptools or
-hatch-requirements-txt. Those files must stay inside the project.
+- A dependency tree that needs a build to resolve. Use a lockfile or a pip installation report.
+- Packages from Git, URLs, local folders outside the project, or another index.
+- Source that the running Python cannot parse. Use the newest Python for PipSentry.
+- Code that exceeds a limit below, and modules over 2 MiB that hold more than plain data.
+- A wheel for another system that could not be listed or has too much different code.
 
-An explicit pip index or a recognized custom source in a project file blocks
-public lookups for that manifest. A uv source blocks only the dependencies it
-names, and workspace members and folders inside the project are skipped, as
-in lockfiles. Git, URL and path sources, archives, unsupported lock entries
-and options such as `--pre` raise warnings. Options that only choose between
-wheels and sdists, such as `--only-binary`, are accepted. External pip configuration, environment variables and private
-names inferred from imports may be invisible to the scanner. Use `--offline`
-when names must stay local. Warnings omit malformed input and credentials.
-Use `--no-snippets` to suppress archive code in shared reports.
+External pip configuration and environment variables are not read. If they add an index, pip
+may install something else than PipSentry looked at.
 
-## Verifying and reading archives
-
-Every declared SHA-256 must match a file in the selected release. Only matching
-files remain eligible. Downloads use HTTPS on `files.pythonhosted.org`, with
-redirects disabled. The digest is verified before parsing. A registry digest
-checks transport integrity. A separately trusted lock or digest also lets you
-detect a change to the expected file.
-
-The scanner chooses one source distribution and at most one wheel, favoring
-non-yanked files and smaller wheels. It reads Python syntax trees, executable
-`.pth` lines and build configuration. Member paths are classified as pip
-writes them: every gzip member is read, `\` separates folders, `.` segments
-are dropped and `SETUP.PY` counts as `setup.py` on case-insensitive systems.
-A tar link at a source path is reported when the installed code differs from
-what was read, or when the link would run as a build script or startup hook.
-
-`setup.py`, `pdm_build.py` and the hooks that `pyproject.toml` declares for
-Hatch, PDM and Poetry are build scripts. An in-tree backend is too, except
-that `exec` alone is expected there. Network or process calls in a module
-body run on import. Those count for importable package modules, not tests,
-documentation, vendored tools or code under `if __name__ == "__main__":`.
-`exec` of a string literal is parsed as code in the same context, two levels
-deep. Deeper or unparseable literals count as unknown code. Decoded,
-decompressed and downloaded values are followed through assignments within a
-function or module. Findings also cover download-and-run shell commands,
-bulk environment transfers, credential and wallet paths, duplicate source
-paths and unsafe build paths.
+## Numbers
 
 | Resource | Limit |
 |---|---|
-| Manifest, Python source or lockfile | 2 MiB per file, 8 MiB per lockfile |
-| Requirements includes | 64 levels, 1,000 files |
+| Manifest or policy | 2 MiB, lockfiles 8 MiB, pip reports 32 MiB |
+| Dependency tree | 2,000 packages |
 | Metadata response | 64 MiB |
-| Metadata cache | 24 hours, 32 MiB budget, 2,048 entries, 4 MiB per entry |
-| Archive | 64 MiB compressed, 512 MiB expanded data read, 50,000 entries |
-| Evidence | 100 examples per signal per archive, 3 per signal in the terminal |
-| Parser subprocess | 90 seconds elapsed, 60 CPU seconds on POSIX, 768 MiB address space on Linux |
+| Archive | 64 MiB compressed, 512 MiB expanded, 50,000 entries |
+| Python module | 2 MiB. Up to 32 MiB if it only holds data, and then it is named |
+| Archive process | 180 seconds, 25 seconds for a file, 768 MiB of memory on Linux |
+| Following behaviour | 3 million steps for a package, 40 nested calls |
+| Different code in other wheels | 48 MiB for a release, 400 wheels |
+| Installed environment | 200,000 files, 512 MiB for a package |
+| Folder audit | 100,000 entries, 20,000 findings |
+| Evidence | 100 examples for each check and severity, 3 in the terminal |
+| Network | 4 attempts, at most 8 seconds apart. `Retry-After` up to 30 seconds is honoured |
 
-The archive worker uses an isolated interpreter that imports only the
-standard library and PipSentry's own package folder, with an empty
-environment. It does not provide a full operating-system sandbox. Keep a CI job timeout. Local import discovery runs
-in the main process. Syntax support depends on the Python version in use.
+| Cached answer | Lifetime |
+|---|---|
+| Project data and advisories | 1 hour |
+| "Not found" | 10 minutes |
+| Provenance | 7 days |
+| Metadata and results tied to a file's digest | 30 and 90 days |
 
-## Interpreting reports
+Reports show when PyPI and OSV sent the data that was used.
 
-[Weights](../src/pipsentry/scoring.py) set review priority. With an install
-hook present, ordinary decoding, environment reads and dynamic execution
-seen only in unrelated files contribute zero points. Evidence stays visible.
-Legitimate compilers, startup helpers and security tools can still match.
+## Reading a result
 
-Unreadable install scripts, more than 10% unreadable Python files, resource
-failures and integrity errors block the scan. Smaller parse gaps, skipped large
-wheels and archives without Python code are visible in the report and block
-`--strict` scans. JSON and SARIF expose the mode and `source_checked` flag.
-Coverage refers to the selected artifacts. Native code, other wheels and
-runtime-generated behavior can escape inspection.
+- **Severity** is how bad it is if the finding is right. **Confidence** is how often such findings are
+  right. **Coverage** says what was read, and **freshness** how old the data is. They are separate fields.
+- Some honest packages start a process or make a network call on import. Read the code that the
+  report points to, then accept it with `approve`.
+- A lookalike name is REVIEW even if the project exists, since many honest projects have similar names.
+- Import names are matched to projects from a list. A name that is not on it is a guess and says so.
 
-The [offline evaluation](../scripts/evaluate.py) uses generated name mutations
-and [harmless fixtures](../tests/fixtures/README.md). The live sample measures
-flags on popular projects. Neither establishes a real-world detection rate.
+## How the figures are made
+
+Popular packages count as harmless, so each REVIEW or BLOCK by the detector is counted as a false
+alarm. The malware comes from
+[DataDog's dataset](https://github.com/DataDog/malicious-software-packages-dataset), whose labels were
+made by other people. Samples dated before 2025 were used to develop the detector. Samples from 2025 on
+were held out and measured once. That says how the detector does on known kinds of attack. It does not
+say how it does against someone who has read this code.

@@ -1,120 +1,63 @@
 # PipSentry
 
-**Review Python projects and dependency changes before you install.**
+**Check Python dependencies before you install them.**
 
-Run `pipsentry` in Terminal or PowerShell. Use `pipsentry audit` for a folder,
-`pipsentry diff` to review a dependency update, `pipsentry check` for package names and
-`pipsentry scan` for a manifest, source tree or archive.
+PipSentry reads packages without installing, importing, building or running them. Each
+package gets one result.
 
-## Install from GitHub
+| Result | Meaning |
+|---|---|
+| `PASS` | Every required check ran and nothing needs your attention |
+| `REVIEW` | Something a person should look at |
+| `BLOCK` | A chain of harmful behaviour, or a hard fact such as a hash mismatch or known malware |
+| `INCOMPLETE` | A required check could not run. The report names the file and the reason |
 
-Install Python 3.11+ and Git. With [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html), run these commands in Terminal or PowerShell.
+`PASS` is not proof of safety. See [measured results](#measured-results) and
+[limits](docs/LEARNING.md#what-it-cannot-see).
+
+## Install
+
+You need Python 3.11 or newer, Git and [pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html).
 
 ```sh
-pipx ensurepath
 pipx install git+https://github.com/Kkg2212/PipSentry.git
+pipsentry --version
 ```
 
-Reopen the terminal if needed. Verify with `pipsentry --version` and `pipsentry --help`.
-Use `pipx upgrade pipsentry` to update or `pipx uninstall pipsentry` to remove it.
+The command is `pipsentry`. `sentry` still works in this release and prints a warning,
+because Sentry's own command line tool has that name. The next release removes it.
 
-## Audit the current folder
+## Use
 
 ```sh
-pipsentry audit
-pipsentry audit ./project --details --fail-on medium
-pipsentry audit ./project --html review.html
+pipsentry check requests 'flask<3.1'          # packages and everything they need
+pipsentry scan requirements.txt               # a manifest, lockfile, folder or archive
+pipsentry compare requests 2.31.0 2.32.3      # what a new release can do that the old one could not
+pipsentry env .venv                           # an installed environment
+pipsentry approve -r requirements.in -o requirements.txt   # pinned, with hashes
+pipsentry diff old/uv.lock uv.lock            # two dependency files, offline
+pipsentry audit ./project                     # a whole folder, offline
 ```
 
-Approve the system prompt for each audit. The audit runs with your existing
-permissions. PipSentry never reads your password or biometric data.
+`scan` reads requirements files, `pyproject.toml`, `setup.cfg`, `uv.lock`, `poetry.lock`,
+`pdm.lock`, `Pipfile.lock`, `pylock.toml`, scripts with inline metadata, pip's
+[installation report](https://pip.pypa.io/en/stable/reference/installation-report/),
+source folders, wheels, zip files and `.tar.gz` archives. For a folder it reads both the
+manifests and the imports.
 
-- **macOS** uses [device owner authentication](https://developer.apple.com/documentation/localauthentication/lapolicy/deviceownerauthentication), including Touch ID or your login password.
-- **Windows 11** uses [Windows Hello](https://learn.microsoft.com/windows/win32/api/userconsentverifierinterop/nf-userconsentverifierinterop-iuserconsentverifierinterop-requestverificationforwindowasync) in a console with a configured PIN or biometric.
-- **Linux** requires `/usr/bin/pamtester`, an interactive terminal and a working PAM login policy.
+| Option | Effect |
+|---|---|
+| `--target 3.12-linux-x86_64` | Judge the files that this system would install |
+| `--all-wheels` | Read every wheel in full. Others are compared by file list by default |
+| `--strict` | Also fail on tolerated gaps, such as wheels that were only compared |
+| `--fail-on review` | Exit with 1 on `REVIEW` as well |
+| `--cooldown 14` | Flag releases younger than 14 days (default 7, `0` turns it off) |
+| `--offline` | No network and no cache. Names or local files only, so the result is `INCOMPLETE` |
+| `--json`, `--sarif`, `--html FILE` | Other report formats, with the same content |
 
-Choose another folder with `pipsentry audit ./project`. To save a report locally,
-run `pipsentry audit ./project --json > report.json`. Keep reports private because
-they include relative paths and package names.
+### Exit codes
 
-The audit recursively checks the selected working tree, including hidden folders.
-The terminal shows each high-risk finding with its relative path, line number
-when available and reason. Medium and low findings are grouped separately by
-type, most frequent first. Counts refer to findings, so one file can contribute
-more than once. The summary also shows coverage gaps and omitted findings.
-Use `--details` for every recorded path and reason in the terminal, or `--json`
-for automation. Add `--fail-on medium` to block on medium findings too.
-
-**Local HTML report**  `--html review.html` creates a self-contained file you can
-open in a browser, search by path or reason and filter by severity or coverage
-gap. It works alongside terminal or JSON output. Choose a new filename outside
-the scanned folder. Existing files are never overwritten. Keep reports private.
-
-Checks include
-
-- Python build, import and startup hooks, decoded or downloaded code and environment transfers
-- Shell download-and-run patterns, disguised executables and suspicious filenames
-- Credential files, private key headers, startup folders and risky POSIX permissions
-- Import and dependency typos, unpinned requirements and local distribution hashes
-- Python source inside wheels, ZIP files and gzip-compressed tar archives
-
-**Privacy.** The audit is offline. It sends no telemetry, uploads no files and
-stores no automatic scan history. Only `--html` writes a report directly. Temporary archive copies are removed after analysis.
-It never installs or runs scanned code, modifies scanned files or quarantines anything.
-
-**Limits.** This is a project review, not whole-device antivirus. The audit
-doesn't inspect native instructions, follow links, read Git history or query
-live advisories. It summarizes repeated reasons per file and reports truncation
-at 100,000 entries or 20,000 findings. See [scanner limits](docs/LEARNING.md).
-Review flagged items before acting. A low score cannot establish safety.
-
-## Compare dependency updates offline
-
-```sh
-pipsentry diff old.txt requirements.txt
-pipsentry diff previous/uv.lock uv.lock --json --fail-on-change
-```
-
-Compare two requirements files (`.txt` or `.in`), `pyproject.toml` files or supported
-lockfiles. Keep the original filenames for TOML and lockfiles in separate folders.
-The comparison groups declarations by normalized name and shows additions,
-removals and changes to version constraints, public source status and SHA-256
-pins. Review notes flag new lookalike names, relaxed exact pins and hash changes.
-JSON includes the full hashes. No PyPI access or OS prompt is needed.
-
-This compares parsed declarations. It does not resolve versions, compare URLs,
-extras or environment markers, or inspect package contents. Requirements
-includes must stay under each input's folder. Warnings mean the comparison
-is incomplete and return exit code 1. Changes alone return 0 unless you set
-`--fail-on-change`.
-
-## Focused dependency checks
-
-These commands are separate from an authenticated directory audit. They query
-public PyPI by default, sending project names and selected versions. Use
-`--offline` for private names. Local archives always stay offline.
-
-```sh
-pipsentry check requests 'six==1.17.0' --no-download
-pipsentry check requests reqeusts --offline --fail-on medium
-pipsentry scan requirements.txt --strict --fail-on high
-pipsentry scan uv.lock --json
-pipsentry scan pyproject.toml --sarif
-pipsentry scan ./src --offline
-pipsentry scan dist/example.whl --sha256 "$EXPECTED_SHA256"
-```
-
-A batch check reviews each distinct name and version constraint once. Put the
-packages together before the flags. One invalid entry produces a warning and
-the other entries still get checked.
-
-Supports requirements, Python imports, pyproject, uv, Poetry and pylock files.
-Online checks select a matching release, check advisories and yanked status,
-and inspect up to one source archive and one wheel. Use a lockfile for resolved
-versions. `--no-download` skips archives, `--no-cache` bypasses the 24-hour
-metadata cache and `--no-snippets` hides source excerpts.
-
-**Exit codes** are the same for every command, the pre-commit hook and the action.
+They are the same for every command, the pre-commit hook and the action.
 
 | Code | Meaning |
 |---|---|
@@ -123,17 +66,91 @@ metadata cache and `--no-snippets` hides source excerpts.
 | `2` | Wrong arguments, or the input or report path cannot be used |
 | `3` | `audit --require-auth` could not verify you |
 
-The pull-request action fails on REVIEW. Everything else fails on BLOCK by default.
-Checks you turn off with `--offline` or `--no-download` make a result INCOMPLETE
-without failing the command. `--strict` also fails on tolerated gaps.
+The pull request action fails on REVIEW. Everything else fails on BLOCK by default.
+Checks you turn off with `--offline`, `--no-download` or `--no-deps` make a result
+INCOMPLETE without failing the command. `--strict` fails on them.
+
+## What it checks
+
+- **Files.** SHA-256 of every download, all wheels of a release, the source archive, build
+  configuration, startup files (`.pth`, `.start`, `sitecustomize`), installed commands,
+  shell, JavaScript and PowerShell scripts, and bytecode without source.
+- **Behaviour.** What runs on install, at Python startup and on import, followed across
+  files. It reports secrets sent to the network, downloads and decoded code that run,
+  startup persistence and hidden process calls, with the calls that lead there.
+- **Names.** Lookalikes of popular projects, also among build requirements.
+- **Releases.** Age, yanked files, PyPI's project status, publisher and provenance.
+- **Advisories.** [OSV](https://osv.dev), with merged aliases and the versions that fix them.
+
+A release is flagged for 7 days after upload, because most malicious releases are found
+within days. A release that fixes an advisory in the version before it is exempt.
+
+Provenance shows where a file was built. It never makes a package safe. Install the
+`attestations` extra to verify signatures yourself:
+`pipx inject pipsentry 'pypi-attestations>=0.0.32,<0.1'`.
+
+## Policy
+
+Settings go in `pyproject.toml` of the folder you run PipSentry in, or in `--policy FILE`.
+The policy of a project you scan is never used.
+
+```toml
+[tool.pipsentry]
+cooldown-days = 7
+fail-on = "review"
+
+[[tool.pipsentry.exceptions]]
+package = "demo"
+version = "1.4.2"
+check = "import_execution"
+sha256 = ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+reason = "Starts its own helper process. Read by the platform team."
+expires = 2027-03-01
+```
+
+An exception covers one check in one version with exactly these files. It needs a reason
+and a last day. Gaps, known malware and hash mismatches cannot be excepted.
+`pipsentry approve demo==1.4.2 --reason "…" --expires 2027-03-01` writes the entry for you,
+along with hashes for `pip install --require-hashes`.
+
+## Pull requests
+
+[This workflow](.github/workflows/dependency-scan.yml) checks what a pull request adds or
+changes, including new indirect packages, and compares each upgrade with the version
+before. The policy comes from the base branch, so a pull request cannot approve itself.
+
+There is also a [pre-commit hook](.pre-commit-hooks.yaml).
+
+## Audit a folder
+
+`pipsentry audit` checks a working tree without network access: Python source, archives,
+scripts, startup folders, credential files, typos and unpinned requirements. It skips and
+lists virtual environments, `node_modules` and files that Git ignores. Add
+`--include-ignored` to read them too, or `--require-auth` to ask for Touch ID, Windows Hello
+or PAM first. It is a project review, not antivirus for a whole computer.
+
+## Privacy
+
+PipSentry has no telemetry and uploads no files. Online commands send the names and versions
+of packages to `pypi.org`, `files.pythonhosted.org` and `api.osv.dev`. Use `--offline` when
+a name must stay private. Answers are cached in `~/.cache/pipsentry`.
+
+## Measured results
+
+@@RESULTS@@
+
+Run it yourself with [`scripts/benchmark.py`](scripts/benchmark.py).
 
 ## Development
 
 ```sh
 python -m pip install -e '.[dev]'
 pytest -W error
+python reliability_probes.py
 ruff check . && ruff format --check src tests scripts
 python scripts/evaluate.py
 ```
 
-[Pre-commit hook](.pre-commit-hooks.yaml) · [Pull-request review](.github/workflows/dependency-scan.yml) · [Scoring](src/pipsentry/scoring.py) · [MIT license](LICENSE)
+[How it works](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODEL.md) ·
+[Limits](docs/LEARNING.md) · [Report format](docs/report.schema.json) ·
+[Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

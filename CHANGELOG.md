@@ -4,10 +4,52 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## 0.3.0 (unreleased)
 
-- Use `sentry <command>` in Terminal or PowerShell. The `pipsentry` alias remains available.
-- Compare dependency files offline with `sentry diff`, including review notes, JSON and optional failure on changes.
-- Review multiple names and pins in one `sentry check` invocation.
-- Add searchable offline HTML reports, full terminal details and a medium threshold to `sentry audit`.
+### Changed in a way you may notice
+
+- Results are `PASS`, `REVIEW`, `BLOCK` or `INCOMPLETE`. All commands, the hook and the action share one
+  exit code table. A missing required check now fails the command.
+- The most serious finding decides. Points are no longer added up, so weak signals never lead to `BLOCK`.
+- `check` and `scan` cover the whole dependency tree. Use `--no-deps` for the old behaviour.
+- `audit` no longer asks for your password or fingerprint. Add `--require-auth` to keep that. On macOS it
+  needs the `auth` extra.
+- `audit` skips and lists virtual environments, `node_modules` and files that Git ignores.
+- The command is `pipsentry`. `sentry` is deprecated and goes away in the next release.
+- JSON, SARIF and HTML follow one versioned [structure](docs/report.schema.json) with stable finding IDs.
+  SARIF levels now follow each finding instead of the whole package.
+- The pre-commit hook takes its threshold from the policy file. The default is still `block`.
+
+### Added
+
+- `pipsentry compare`: new behaviour, startup files, commands, dependencies, compiled files and publishers
+  between two releases. The pull request gate runs it for every upgrade.
+- `pipsentry env`: inspect an installed environment, including changed files and files of no package.
+- `pipsentry approve` and `[tool.pipsentry]` exceptions with a reason, an expiry and file hashes.
+- A release cooldown, PyPI project status, provenance and publisher changes, and OSV advisories.
+- `Pipfile.lock`, `pdm.lock`, `setup.cfg`, inline script metadata and pip installation reports.
+- `--target` for another Python or platform, and `--all-wheels`.
+- Coverage for each file of a release, with its SHA-256, upload time and the reason for each gap.
+- `.start` files, installed scripts, commands that shadow common tools, bytecode without source, shell,
+  JavaScript and PowerShell files, and lookalike names among build requirements.
+- Retries with backoff and `Retry-After`, and a digest and lifetime for each cache entry.
+- `scripts/benchmark.py`, `scripts/refresh_data.py`, fuzz tests and unseen attack variants.
+
+### Fixed
+
+- `requests` to `requests[socks]`, removed markers and moved origins are changes in `diff` and the action.
+- One heavy or broken file no longer erases the evidence from the rest of an archive.
+- Behaviour is followed through functions, classes, threads and other files of the package.
+- A comment that ends in `\` no longer hides the next requirement. Only the first option on a requirements
+  line was checked before.
+- A `.tar.gz` with data after its last readable entry is `INCOMPLETE`. It was silently cut off.
+- Harmless findings can no longer use up the room for a serious one of the same kind.
+- `import` lines with leading spaces in `.pth` files count as startup code, as in Python 3.15.
+- `-e .`, local paths, `--pre`, the official index URL and extras that refer to the project itself work.
+
+### Before the trust checks
+
+- Compare dependency files offline with `pipsentry diff`, including review notes, JSON and optional failure on changes.
+- Review multiple names and pins in one `pipsentry check` invocation.
+- Add searchable offline HTML reports, full terminal details and a medium threshold to `pipsentry audit`.
 - Escape filenames that legacy terminal encodings cannot display and correct Windows paths in pull-request warnings.
 - Run the full test suite and detector evaluation on macOS and Windows in CI.
 
