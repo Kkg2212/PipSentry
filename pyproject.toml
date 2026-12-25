@@ -28,6 +28,8 @@ classifiers = [
 dependencies = [
   "packaging>=26.4,<27",
   "requests>=2.34.2,<3",
+  # pip's own resolver algorithm. Pure Python with no dependencies.
+  "resolvelib>=1.2.1,<2",
 ]
 
 [project.urls]

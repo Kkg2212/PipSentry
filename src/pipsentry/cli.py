@@ -18,7 +18,7 @@ from packaging.version import Version
 from pipsentry import __version__
 from pipsentry.artifacts import differences
 from pipsentry.checks.registry import ExistenceCheck, MetadataCheck, release_history
-from pipsentry.checks.releases import check_release, select_release
+from pipsentry.checks.releases import check_release, index_entry, select_release
 from pipsentry.checks.typos import TyposquatCheck
 from pipsentry.environment import EXAMPLES, Environment, TargetError
 from pipsentry.extract import (
@@ -27,6 +27,7 @@ from pipsentry.extract import (
     extract_project,
 )
 from pipsentry.models import Finding, Target, named_targets
+from pipsentry.pip_report import extract_pip_report, is_pip_report
 from pipsentry.policy import (
     EXIT_FAILED,
     EXIT_OK,
@@ -48,6 +49,7 @@ from pipsentry.report import (
 from pipsentry.scoring import PARTIAL_SIGNALS, is_incomplete, score_findings
 from pipsentry.static_analysis.analyzer import StaticAnalysisCheck, examine_local
 from pipsentry.static_analysis.facts import Facts
+from pipsentry.tree import Tree, resolve
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +173,30 @@ class _Inspector:
         return found
 
 
+def expand(
+    result: ExtractionResult,
+    client: PyPIClient,
+    env: Environment,
+    *,
+    download: bool,
+) -> Tree:
+    """Everything that installing the declared targets would bring along."""
+    static = StaticAnalysisCheck(client, env=env) if download else None
+
+    def sdist_metadata(file: dict) -> dict:
+        entry = index_entry(file, wheel=False)
+        return static._inspect(entry).facts.metadata
+
+    return resolve(
+        list(result.declarations),
+        result.constraints,
+        client,
+        env,
+        sdist_metadata if static else None,
+        edges=result.edges,
+    )
+
+
 def inspect_packages(
     packages: set[str] | dict[str, Target],
     client: PyPIClient | None,
@@ -198,6 +224,11 @@ def inspect_packages(
         if report is not None:
             reports[label] = report
     return reports, errors
+
+
+def origins_of(result: ExtractionResult) -> list[tuple[Target, tuple[str, int]]]:
+    """Declarations in reverse, so a dict keeps the first place a name appears."""
+    return list(reversed(result.declarations.items()))
 
 
 def _report(findings: list[Finding], metadata: dict) -> dict:
@@ -397,6 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     warnings: list[str] = []
     origins: dict[str, tuple[str, int]] = {}
     local = None
+    dependencies = None
     if args.command == "check":
         result = ExtractionResult()
         for index, value in enumerate(args.package, 1):
@@ -439,7 +471,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             if args.sha256 is not None:
                 parser.error("--sha256 requires a local package archive")
-            result = extract(path)
+            if is_pip_report(path):
+                result, reported = extract_pip_report(path)
+                env = env or reported
+            else:
+                result = extract(path)
             packages = named_targets(result.declarations)
             warnings = result.warnings
             origins = {key: result.declarations[t] for key, t in packages.items()}
@@ -458,6 +494,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         client = None
         if not args.offline:
             client = PyPIClient(ttl=0) if args.no_cache else PyPIClient()
+        if client is not None and args.deps:
+            tree = expand(
+                result, client, env or Environment.current(), download=args.download
+            )
+            warnings += tree.problems
+            declared = {canonicalize_name(t.name): w for t, w in origins_of(result)}
+            packages = named_targets(tree.targets)
+            for label, target in packages.items():
+                root = canonicalize_name((target.via or (target.name,))[0])
+                if args.command == "scan" and root in declared:
+                    origins[label] = declared[root]
+            dependencies = {
+                "method": tree.method,
+                "direct": sum(not t.via for t in packages.values()),
+                "total": len(packages),
+            }
         reports, errors = inspect_packages(
             packages,
             client,
@@ -493,7 +545,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["verdict"] = str(shown)
     failed = gate_fails(base.values(), args.fail_on, warnings)
     overall = worst(Verdict(r["verdict"]) for r in reports.values())
-    if warnings and overall is not Verdict.BLOCK:
+    untraced = mode != "archive" and dependencies is None and bool(reports)
+    if (warnings or untraced) and overall is not Verdict.BLOCK:
         overall = Verdict.INCOMPLETE
     if args.sarif:
         json_output(
@@ -513,6 +566,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "verdict": str(overall),
                 "source_checked": source_checked,
                 "mode": mode,
+                "dependencies": dependencies
+                or {
+                    "method": "not checked",
+                    "direct": len(reports),
+                    "total": len(reports),
+                },
             }
         )
     else:

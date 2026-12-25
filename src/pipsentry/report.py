@@ -158,6 +158,8 @@ def render_terminal(
         if incomplete and "verdict" not in report:
             summary += "  INCOMPLETE"
         _print(summary, 33 if incomplete else colors[rating["severity"]])
+        if report.get("path"):
+            _print(f"  needed by {' → '.join(report['path'][:-1])}")
         if report.get("sha256"):
             _print(f"  SHA-256  {report['sha256']}")
         if report.get("freshness", {}).get("metadata"):

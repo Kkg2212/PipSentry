@@ -9,6 +9,7 @@ import pytest
 
 from pipsentry.cli import main
 from pipsentry.extract import extract_manifest, extract_pyproject, extract_requirements
+from pipsentry.tree import Tree
 
 
 def by_name(result):
@@ -108,6 +109,8 @@ def pr_check():
     spec = importlib.util.spec_from_file_location("check_added", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # These tests are about what changed. test_tree covers resolving.
+    module.expand = lambda result, *_, **__: Tree(list(result.declarations))
     return module
 
 

@@ -351,6 +351,7 @@ def extract_pipfile_lock(
                     public=not private,
                     extras=frozenset(map(canonicalize_name, entry.get("extras", []))),
                     marker=normalized_marker(entry.get("markers", "")),
+                    locked=True,
                     group=group,
                 )
             except (ValueError, TypeError, AttributeError):

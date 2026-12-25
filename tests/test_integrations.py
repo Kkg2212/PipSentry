@@ -8,6 +8,7 @@ import pytest
 
 from pipsentry.hooks import main as hook
 from pipsentry.models import Target
+from pipsentry.tree import Tree
 
 
 @pytest.fixture
@@ -16,6 +17,8 @@ def pr_check():
     spec = importlib.util.spec_from_file_location("check_added", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # These tests are about what changed. test_tree covers resolving.
+    module.expand = lambda result, *_, **__: Tree(list(result.declarations))
     return module
 
 
@@ -212,3 +215,52 @@ def test_pr_checks_hash_only_changes_and_batches_git_reads(
     assert pr_check.main([base, head]) == 0
     assert seen == [Target("example", "==1", frozenset(["b" * 64]))]
     assert calls.count(("cat-file", "--batch")) == 2
+
+
+def test_pr_also_checks_what_a_changed_package_brings_in(pr_check, monkeypatch):
+    from pipsentry.extract import ExtractionResult
+
+    old, new = Target("old"), Target("new")
+    before = [old, Target("shared", "==1", via=("old",))]
+    # "new" also forces another version of something "old" already needed.
+    after = [
+        old,
+        new,
+        Target("shared", "==2", via=("old",)),
+        Target("fresh", "==1", via=("new",)),
+        Target("deeper", "==1", via=("new", "fresh")),
+    ]
+    monkeypatch.setattr(
+        pr_check,
+        "expand",
+        lambda result, *_, **__: Tree(after if new in result.declarations else before),
+    )
+    found = pr_check.tree_of(
+        {old}, {old, new}, ExtractionResult(), ExtractionResult(), None
+    )
+    assert [(t.name, t.specifier) for t in found.targets] == [
+        ("new", ""),
+        ("shared", "==2"),
+        ("fresh", "==1"),
+        ("deeper", "==1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "failed,shown", [(False, ["new gap"]), (True, ["gap", "new gap"])]
+)
+def test_pr_reports_new_gaps_and_every_failed_resolution(
+    pr_check, monkeypatch, failed, shown
+):
+    from pipsentry.extract import ExtractionResult
+
+    old, new = Target("old"), Target("new")
+
+    def expand(result, *_, **__):
+        both = new in result.declarations
+        problems = ["gap", "new gap"] if both else ["gap"]
+        return Tree(list(result.declarations), problems, failed=failed)
+
+    monkeypatch.setattr(pr_check, "expand", expand)
+    details = ExtractionResult(), ExtractionResult()
+    assert pr_check.tree_of({old}, {old, new}, *details, None).problems == shown

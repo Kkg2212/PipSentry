@@ -76,7 +76,7 @@ def test_blocked_package_fails_by_default(monkeypatch, capsys, flags, code):
         "pipsentry.cli.inspect_packages",
         lambda *a, **_: ({"bad": report("missing")}, []),
     )
-    assert main(["check", "bad", "--json", *flags]) == code
+    assert main(["check", "bad", "--json", "--no-deps", *flags]) == code
     data = json.loads(capsys.readouterr().out)
     assert data["packages"]["bad"]["verdict"] == "BLOCK"
     assert data["verdict"] == "BLOCK"
@@ -87,9 +87,9 @@ def test_review_passes_the_default_gate_but_is_named(monkeypatch, capsys):
         "pipsentry.cli.inspect_packages",
         lambda *a, **_: ({"odd": report("typosquat")}, []),
     )
-    assert main(["check", "odd"]) == 0
+    assert main(["check", "odd", "--no-deps"]) == 0
     assert "REVIEW" in capsys.readouterr().out
-    assert main(["check", "odd", "--fail-on", "review"]) == 1
+    assert main(["check", "odd", "--no-deps", "--fail-on", "review"]) == 1
 
 
 def test_offline_result_is_never_called_a_pass(capsys):

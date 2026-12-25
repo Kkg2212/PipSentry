@@ -9,7 +9,6 @@ from pipsentry.environment import Environment
 from pipsentry.models import Finding, Target
 from pipsentry.pypi_client import PyPIClient, PyPIError
 from pipsentry.selection import (
-    ReleaseFile,
     choose_version,
     parse_files,
     release_files,
@@ -30,6 +29,8 @@ def select_release(
     if index is None:
         raise PyPIError("PyPI supplied no file list for this project")
     files = parse_files(target.name, index["files"])
+    if target.resolved:
+        target = replace(target, specifier=f"=={target.resolved}", constraints=())
     selected = choose_version(files, target, env)
     if selected is None and target.hashes:
         # Tell "wrong hash" apart from "no such version": check_release reports it.
@@ -42,14 +43,16 @@ def select_release(
         release = client.get(target.name, str(selected))
         if release is None:
             raise PyPIError("PyPI lists files for a release it has no metadata for")
-    return release, [_entry(f) for f in release_files(files, selected)]
+    return release, [
+        index_entry(f.data, f.wheel) for f in release_files(files, selected)
+    ]
 
 
-def _entry(file: ReleaseFile) -> dict:
+def index_entry(file: dict, wheel: bool) -> dict:
     """An index entry in the shape of PyPI's JSON API, which the checks read."""
     return {
         "filename": file["filename"],
-        "packagetype": "bdist_wheel" if file.wheel else "sdist",
+        "packagetype": "bdist_wheel" if wheel else "sdist",
         "url": file["url"],
         "size": file["size"],
         "digests": {"sha256": file["sha256"]},

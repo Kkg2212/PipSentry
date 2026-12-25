@@ -16,13 +16,15 @@ from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
-from pipsentry.cli import inspect_packages
-from pipsentry.extract import extract_manifest, is_manifest
+from pipsentry.cli import expand, inspect_packages
+from pipsentry.environment import Environment
+from pipsentry.extract import ExtractionResult, extract_manifest, is_manifest
 from pipsentry.locks import MAX_LOCK, is_lock
 from pipsentry.models import Target, named_targets
 from pipsentry.policy import EXIT_FAILED, gate_fails, verdict
 from pipsentry.pypi_client import PyPIClient
 from pipsentry.report import render_terminal
+from pipsentry.tree import Tree
 
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SNAPSHOT = 20 * 1024 * 1024
@@ -51,8 +53,13 @@ def _copy_blobs(entries: list[tuple[Path, str, int]]) -> None:
         path.write_bytes(content)
 
 
-def inventory(ref: str) -> tuple[set[Target], list[tuple[str, bytes]]]:
+def inventory(
+    ref: str, extra: ExtractionResult | None = None
+) -> tuple[set[Target], list[tuple[str, bytes]]]:
     """Dependency names declared in the manifests at ``ref``.
+
+    ``extra`` collects constraints and lockfile edges, which only matter for the
+    dependency tree.
 
     Each warning pairs a printable message with a private comparison digest.
     Manifests are copied out of git into a temp folder first. Other .txt and .in
@@ -110,6 +117,10 @@ def inventory(ref: str) -> tuple[set[Target], list[tuple[str, bytes]]]:
             if not path.exists():
                 continue
             result = extract_manifest(path, root, compare_warnings=True)
+            if extra is not None:
+                extra.constraints += result.constraints
+                for name, needs in result.edges.items():
+                    extra.edges.setdefault(name, set()).update(needs)
             packages.update(
                 replace(t, name=canonicalize_name(t.name)) for t in result.declarations
             )
@@ -126,6 +137,45 @@ def _without_lines(warning: str) -> str:
     return re.sub(r":\d+:", ":", warning)
 
 
+def tree_of(
+    before: set[Target],
+    after: set[Target],
+    old: ExtractionResult,
+    new: ExtractionResult,
+    client: PyPIClient,
+) -> Tree:
+    """The changed packages, and every indirect one that is new or has a new version.
+
+    Both sides are resolved in full. A changed package can force another version of
+    something that an unchanged package already needed.
+    """
+
+    def resolved(targets: set[Target], details: ExtractionResult) -> Tree:
+        result = ExtractionResult(constraints=details.constraints, edges=details.edges)
+        result.declarations = {t: ("", 1) for t in sorted(targets, key=str)}
+        return expand(result, client, Environment.current(), download=True)
+
+    tree = resolved(after, new)
+    if not any(t.via for t in tree.targets) and not tree.problems:
+        tree.targets = [t for t in tree.targets if t not in before]
+        return tree
+    base = resolved(before, old)
+    known = {(canonicalize_name(t.name), t.specifier) for t in base.targets if t.via}
+    tree.targets = [
+        t
+        for t in tree.targets
+        if (
+            (canonicalize_name(t.name), t.specifier) not in known
+            if t.via
+            else t not in before
+        )
+    ]
+    # A gap about one package may be old. A failed resolution hides new packages.
+    if not tree.failed:
+        tree.problems = [p for p in tree.problems if p not in base.problems]
+    return tree
+
+
 def main(argv: list[str] | None = None) -> int:
     """Exit 1 if the PR adds anything that needs review, a new warning, or something
     we couldn't fully check. See pipsentry.policy for the exit codes.
@@ -135,8 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("head", help="Head commit")
     args = parser.parse_args(argv)
     try:
-        before, before_warnings = inventory(args.base)
-        after, after_warnings = inventory(args.head)
+        old, new = ExtractionResult(), ExtractionResult()
+        before, before_warnings = inventory(args.base, old)
+        after, after_warnings = inventory(args.head, new)
     except (subprocess.CalledProcessError, OSError, ValueError) as exc:
         render_terminal({}, [f"Could not compare Git trees ({type(exc).__name__})"])
         return EXIT_FAILED
@@ -150,8 +201,14 @@ def main(argv: list[str] | None = None) -> int:
             known[key] -= 1
         else:
             new_warnings.append(warning)
-    reports, errors = inspect_packages(named_targets(after - before), PyPIClient())
-    warnings = new_warnings + errors
+    client = PyPIClient()
+    problems = []
+    targets = after - before
+    if targets or old.constraints != new.constraints:
+        tree = tree_of(before, after, old, new, client)
+        targets, problems = tree.targets, tree.problems
+    reports, errors = inspect_packages(named_targets(targets), client)
+    warnings = new_warnings + problems + errors
     verdicts = {name: verdict(report) for name, report in reports.items()}
     for name, report in reports.items():
         report["verdict"] = str(verdicts[name])

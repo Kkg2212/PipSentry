@@ -58,13 +58,14 @@ def test_batch_partial_failure_and_redaction(monkeypatch, capsys):
                 "other @ https://secret@example.invalid",
                 "PyYAML",
                 "--json",
+                "--no-deps",
             ]
         )
         == 1
     )
     out = capsys.readouterr().out
     assert "secret" not in out and "example.invalid" not in out
-    assert calls == ["PyYAML", "six"]
+    assert sorted(calls) == ["PyYAML", "six"]
     assert len(json.loads(out)["warnings"]) == 3
 
 

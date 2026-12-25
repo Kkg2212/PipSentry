@@ -39,6 +39,12 @@ class Target:
     # An undeclared import whose project name was guessed.
     guessed: bool = False
     sources: tuple[tuple[str, int], ...] = field(default=(), compare=False)
+    # Listed by a lockfile or pip report, or chosen by the resolver.
+    locked: bool = field(default=False, compare=False)
+    # The version chosen for a requirement that names a range.
+    resolved: str = field(default="", compare=False)
+    # Packages between the project and this one, outermost first.
+    via: tuple[str, ...] = field(default=(), compare=False)
 
     def describe(self) -> dict:
         """The declared fields that reports show, leaving out defaults."""
@@ -51,6 +57,8 @@ class Target:
             "constraints": list(self.constraints),
             "guessed": self.guessed,
         }
+        if self.via:
+            shown["path"] = [*self.via, self.name]
         return {key: value for key, value in shown.items() if value}
 
 

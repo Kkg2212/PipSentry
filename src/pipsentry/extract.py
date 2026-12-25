@@ -25,6 +25,7 @@ from pipsentry.locks import (
     PUBLIC_INDEX,
     is_lock,
     is_public_index,
+    locked_edges,
     locked_target,
 )
 from pipsentry.models import Constraint, Target
@@ -62,6 +63,8 @@ class ExtractionResult:
     declarations: dict[Target, tuple[str, int]] = field(default_factory=dict)
     # Limits from -c files, including those for packages nothing here requires.
     constraints: list[Constraint] = field(default_factory=list)
+    # canonical name -> names it needs, from lockfiles. "" is the project itself.
+    edges: dict[str, set[str]] = field(default_factory=dict)
     _stored: dict[Target, Target] = field(default_factory=dict, repr=False)
     # canonical name -> spelling first seen, so Django and django count once.
     _spellings: dict[str, str] = field(default_factory=dict, repr=False)
@@ -528,7 +531,9 @@ def extract_lock(path: Path, *, compare_warnings: bool = False) -> ExtractionRes
             )
             continue
         if target:
-            result.add_target(target, (str(path), number))
+            result.add_target(replace(target, locked=True), (str(path), number))
+        for name, needs in locked_edges(entry, project=target is None):
+            result.edges.setdefault(name, set()).update(needs)
     return result
 
 
@@ -592,6 +597,8 @@ def _merge(result: ExtractionResult, other: ExtractionResult, group: str = "") -
     for target, where in other.declarations.items():
         result.add_target(replace(target, group=target.group or group), where)
     result.constraints += other.constraints
+    for name, needs in other.edges.items():
+        result.edges.setdefault(name, set()).update(needs)
     for index, warning in enumerate(other.warnings):
         digest = (other.warning_digests or {}).get(index)
         if result.warning_digests is not None and digest is not None:

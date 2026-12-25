@@ -44,6 +44,8 @@ This file records decisions, evidence and open items. Newest evidence goes under
 | `test_audit`, `test_upgrade` login tests | Pass `--require-auth` | OS login is opt-in (1.6) |
 | `test_cli::test_version_flag` | Expects `pipsentry` | The documented name (1.8) |
 | `test_cli::test_scan_requirements_json` | Two `verdict` fields added | Verdicts are reported (1.7) |
+| Fakes in `test_releases`, `test_cli`, `test_policy`, `test_hardening`, `test_upgrade` | Gained `index()` and return an `Examination`. Calls that are not about dependencies pass `--no-deps` | File lists come from the Simple API, and the full tree is checked by default (2.1-2.3) |
+| `test_static_analysis` archive cases | Named test ids | Archive bytes contain a timestamp, which broke parallel runs |
 
 ## Decisions
 
@@ -61,3 +63,17 @@ This file records decisions, evidence and open items. Newest evidence goes under
 - Checks the user turns off (`--offline`, `--no-download`) give INCOMPLETE but exit 0. `--strict` fails.
 - `pyobjc` moved to the `auth` extra, since login is opt-in.
 - Work happens on branch `trust-gate-overhaul`. Nothing is pushed, tagged or published.
+- `resolvelib` is a new dependency: pip's own resolver algorithm, pure Python, no dependencies of its own.
+  It is given only wheel metadata published by PyPI (PEP 658) or final sdist metadata (PEP 643). Anything
+  else would need a build, so it is reported as INCOMPLETE.
+- `--no-deps` is a chosen limit like `--no-download`: INCOMPLETE, exit 0, and a failure with `--strict`.
+- The PR gate resolves the tree before and after the change and inspects the difference, because a changed
+  package can force another version of something an unchanged package needs.
+
+## Phase 2 evidence
+
+- `check cryptography numpy six --strict` now separates files read in full, compared by list, and skipped.
+- numpy cold: 16.1 s before parallel member reads and shared connections, about 10 s after.
+- Live: `check requests "uvicorn[standard]"` resolved 15 packages in 5.3 s with a path for each.
+- Live: a pip report for `flask<3.1` gave 7 exact files, each matched by SHA-256.
+- Probes: 10 of 31. All that remain are detection work (Phase 3).

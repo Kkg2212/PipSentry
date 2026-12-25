@@ -70,7 +70,8 @@ class Environment:
     name: str
     python: str  # full version, compared with Requires-Python
     markers: dict[str, str]
-    _ranks: dict[tags.Tag, int]
+    # None accepts every wheel.
+    _ranks: dict[tags.Tag, int] | None
 
     @classmethod
     def current(cls) -> Environment:
@@ -115,10 +116,22 @@ class Environment:
             ranks.setdefault(tag, len(ranks))
         return cls(f"{python}-{match[3].lower()}", f"{python}.99", markers, ranks)
 
+    @classmethod
+    def from_report(cls, markers: dict[str, str]) -> Environment:
+        """The environment of a pip report. pip has already matched the wheel tags."""
+        python = markers["python_full_version"].rstrip("+")
+        platform = f"{markers.get('sys_platform', '')}-"
+        platform += markers.get("platform_machine", "")
+        name = f"{markers.get('python_version', python)}-{platform.strip('-')}"
+        name = re.sub(r"[^\w.-]", "?", name).rstrip("-")
+        return cls(name, python, {**markers, "extra": ""}, None)
+
     def wheel_rank(self, filename: str) -> int | None:
         """Position of the wheel's best tag, or None if pip would not install it."""
         try:
             *_, found = parse_wheel_filename(filename)
         except (InvalidWheelFilename, ValueError):
             return None
+        if self._ranks is None:
+            return 0
         return min((self._ranks[t] for t in found if t in self._ranks), default=None)

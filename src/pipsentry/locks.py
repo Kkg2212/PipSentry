@@ -100,6 +100,25 @@ def _artifacts(entry: dict, listed: bool) -> list:
     return [entry["sdist"], *wheels] if "sdist" in entry else wheels
 
 
+def locked_edges(entry: object, project: bool) -> list[tuple[str, set[str]]]:
+    """(package, what it needs). Used to explain a package, never to judge it."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+        return []
+    needs: set[str] = set()
+    groups = [entry.get("dependencies")]
+    for key in ("optional-dependencies", "dev-dependencies"):  # uv
+        value = entry.get(key)
+        groups += value.values() if isinstance(value, dict) else []
+    for group in groups:
+        for item in group if isinstance(group, (list, dict)) else ():
+            # A table (uv, pylock), a key (Poetry) or a requirement string (PDM).
+            name = item.get("name") if isinstance(item, dict) else item
+            match = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(name))
+            if match:
+                needs.add(canonicalize_name(match[0]))
+    return [("" if project else canonicalize_name(entry["name"]), needs)]
+
+
 def locked_target(entry: dict, filename: str) -> Target | None:
     """None for the project's own folders. Other non-registry sources require review."""
     if not isinstance(entry, dict):

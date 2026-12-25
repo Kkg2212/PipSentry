@@ -247,6 +247,8 @@ class PyPIClient:
         self.cache = DiskCache(
             self.cache_dir, max_bytes=MAX_CACHE, clock=lambda: _now()
         )
+        self._indexes: dict[str, dict | None] = {}
+        self._lock = threading.Lock()
         # Per thread, so parallel lookups cannot evict each other's project.
         self._local = threading.local()
         # Results tied to a file digest. Kept apart so they cannot push out metadata.
@@ -358,6 +360,9 @@ class PyPIClient:
     def index(self, package: str) -> dict | None:
         """Project status and all files, including provenance and metadata digests."""
         name = canonicalize_name(package, validate=True)
+        with self._lock:
+            if name in self._indexes:
+                return self._indexes[name]
 
         def load():
             data = self._json(f"simple/{quote(name, safe='')}/", name, SIMPLE_JSON)
@@ -372,6 +377,11 @@ class PyPIClient:
 
         value, stored = self._cached("index", name, load, check)
         self._ages[name, "index"] = stored
+        with self._lock:
+            # The resolver and the inspection both read it.
+            while len(self._indexes) >= 256:
+                del self._indexes[next(iter(self._indexes))]
+            self._indexes[name] = value
         return value
 
     def provenance(self, package: str, version: str, filename: str) -> dict | None:

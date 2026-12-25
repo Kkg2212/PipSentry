@@ -11,6 +11,7 @@ from conftest import simple_index
 from pipsentry.cli import inspect_packages, main
 from pipsentry.pypi_client import PyPIClient, PyPIError
 from pipsentry.scoring import score_findings
+from pipsentry.tree import Tree
 
 
 def finding(kind):
@@ -39,6 +40,9 @@ def test_scan_requirements_json(tmp_path, capsys, monkeypatch):
     )
     path = tmp_path / "requirements.txt"
     path.write_text("requests>=2\nPyYAML\n")
+    monkeypatch.setattr(
+        "pipsentry.cli.expand", lambda result, *_, **__: Tree([*result.declarations])
+    )
     assert main(["scan", str(path), "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "packages": {
@@ -54,6 +58,7 @@ def test_scan_requirements_json(tmp_path, capsys, monkeypatch):
         "verdict": "PASS",
         "source_checked": True,
         "mode": "full",
+        "dependencies": {"method": "resolved", "direct": 2, "total": 2},
     }
 
 
@@ -79,7 +84,7 @@ def test_json_declared_at_is_relative_inside_working_directory(
     )
     (tmp_path / "requirements.txt").write_text("six\n")
     monkeypatch.chdir(tmp_path)
-    assert main(["scan", "requirements.txt", "--json"]) == 0
+    assert main(["scan", "requirements.txt", "--no-deps", "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["packages"]["six"]["declared_at"] == "requirements.txt:1"
 
@@ -258,7 +263,7 @@ def test_cli_fails_for_high_risk(monkeypatch, capsys):
             [],
         ),
     )
-    assert main(["check", "bad", "--json", "--fail-on-high"]) == 1
+    assert main(["check", "bad", "--json", "--no-deps", "--fail-on-high"]) == 1
     assert '"score": 70' in capsys.readouterr().out
 
 
@@ -271,7 +276,7 @@ def test_cli_reports_incomplete_scan(monkeypatch, capsys):
             [],
         ),
     )
-    assert main(["check", "pkg", "--sarif"]) == 1
+    assert main(["check", "pkg", "--no-deps", "--sarif"]) == 1
     assert '"ruleId": "incomplete"' in capsys.readouterr().out
 
 
@@ -332,9 +337,9 @@ def test_no_download_is_visible_in_every_output(monkeypatch, capsys):
         return {p: {"findings": [], "risk": score_findings([])} for p in packages}, []
 
     monkeypatch.setattr("pipsentry.cli.inspect_packages", fake)
-    assert main(["check", "six", "--no-download", "--json"]) == 0
+    assert main(["check", "six", "--no-download", "--no-deps", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["source_checked"] is False
-    assert main(["check", "six", "--no-download"]) == 0
+    assert main(["check", "six", "--no-download", "--no-deps"]) == 0
     assert "Source code was not checked" in capsys.readouterr().out
     assert seen == [False, False]
 
