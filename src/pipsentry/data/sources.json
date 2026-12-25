@@ -1,0 +1,15 @@
+{
+  "popular_names": {
+    "source": "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json",
+    "source_sha256": "d502e930718526669932733ad284d921e2bcd6b315148c810382a9d20113c9e0",
+    "updated": "2026-12-01",
+    "projects": 3000,
+    "sha256": "a51225f94867ccf2641b546bda1d859aa5c0cc511af54a68d8740d4f7ec2e966"
+  },
+  "import_names": {
+    "source": "File lists of wheels from the top 1000 projects on PyPI",
+    "updated": "2026-12-25",
+    "entries": 368,
+    "sha256": "ac2052e2aec1f2bd56f69519f21d6f2307af335b71b280117e6c5ed40f906147"
+  }
+}

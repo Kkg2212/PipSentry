@@ -81,3 +81,28 @@ This file records decisions, evidence and open items. Newest evidence goes under
 - Live: `check requests "uvicorn[standard]"` resolved 15 packages in 5.3 s with a path for each.
 - Live: a pip report for `flask<3.1` gave 7 exact files, each matched by SHA-256.
 - Probes: 10 of 31. All that remain are detection work (Phase 3).
+
+## Phase 3 evidence
+
+- Probes: 31 of 31.
+- Development malware (400 samples from DataDog's dataset dated before 2025, picked by hash, 4 unreadable):
+  296 BLOCK, 70 REVIEW, 30 PASS among 396 readable. These samples were used to find gaps, so this is
+  not a result. The held-out set (567 samples from 2025 on) has not been downloaded.
+- Development benign set (250 packages from popularity ranks 501-1000): no BLOCK, 2 to 3 REVIEW, 4 INCOMPLETE.
+  The top 500 have not been scanned with the new detector and are kept for the final measurement.
+- Popular names refreshed from the 2026-12-01 snapshot. The leave-one-out typo rate went from 45 to 48 of
+  500 (9.0% to 9.6%) because the list changed, not the check.
+- The import map grew from 77 hand-made entries to 368, read from wheel file lists.
+
+## Phase 3 decisions
+
+- `flow.py` interprets each program with bounds on steps, depth, loop unrolling and variants per function.
+  Reaching a bound is INCOMPLETE.
+- Context decides severity. Code that runs by itself (install, startup, import) is judged harder than code
+  that waits for a call. Files that a source archive does not install are LOW context.
+- Build code of a source archive drops one level when a wheel fits the target, because pip never runs it.
+  A chain there is still REVIEW. `--target` changes which wheel fits.
+- At import, a call through more than 6 functions to an address that cannot be worked out is LOW. A known
+  or decoded address is not.
+- `setup.py` branches for other commands (`if "publish" in sys.argv`) are not followed.
+- Files that only Python 2 can parse are named but are not a gap, because Python 3 cannot run them.
