@@ -24,9 +24,6 @@ pipx install git+https://github.com/Kkg2212/PipSentry.git
 pipsentry --version
 ```
 
-The command is `pipsentry`. `sentry` still works in this release and prints a warning,
-because Sentry's own command line tool has that name. The next release removes it.
-
 ## Use
 
 ```sh
