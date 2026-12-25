@@ -432,6 +432,7 @@ def test_compressed_metadata_bomb_is_bounded_before_tar_parse(tmp_path, monkeypa
         archive_bytes(b"invalid (", "pkg/a.py"),
         archive_bytes(b"", "readme.txt"),
     ],
+    ids=["empty", "not-gzip", "broken-source", "no-source"],
 )
 def test_unreadable_or_empty_archive_is_not_clean(tmp_path, content):
     path = tmp_path / "a.tar.gz"
@@ -523,7 +524,9 @@ def test_wheel_code_is_inspected_and_labelled(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "content", [b"", b"not a zip", wheel_bytes({"a.py": b"x = 1\n"})[:-30]]
+    "content",
+    [b"", b"not a zip", wheel_bytes({"a.py": b"x = 1\n"})[:-30]],
+    ids=["empty", "not-zip", "truncated"],
 )
 def test_unreadable_wheel_is_incomplete(tmp_path, content):
     path = tmp_path / "download"

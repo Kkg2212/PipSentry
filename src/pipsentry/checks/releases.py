@@ -1,52 +1,63 @@
 """Select exactly the requested PyPI release and check its security metadata."""
 
 import re
+from dataclasses import replace
 
-from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
+from pipsentry.environment import Environment
 from pipsentry.models import Finding, Target
 from pipsentry.pypi_client import PyPIClient, PyPIError
+from pipsentry.selection import (
+    ReleaseFile,
+    choose_version,
+    parse_files,
+    release_files,
+)
 
 
-def _pinned(spec: SpecifierSet) -> bool:
-    return any(
-        s.operator in {"==", "==="} and not s.version.endswith(".*") for s in spec
-    )
+def select_release(
+    project: dict,
+    index: dict | None,
+    target: Target,
+    client: PyPIClient,
+    env: Environment,
+) -> tuple[dict, list[dict]] | None:
+    """The release pip would install and its files, or None if nothing matches.
 
-
-def _select(project: dict, spec: SpecifierSet) -> str | None:
-    """Select by version order. Allow a yanked release only for a pin."""
-    pinned = _pinned(spec)
-    available = {}
-    for raw, files in project.get("releases", {}).items():
-        if not files or (not pinned and all(f.get("yanked") for f in files)):
-            continue
-        try:
-            parsed = Version(raw)
-        except ValueError:
-            continue
-        available[parsed] = raw
-    chosen = max(spec.filter(available), default=None)
-    return available.get(chosen)
-
-
-def select_release(project: dict, target: Target, client: PyPIClient) -> dict | None:
-    """Never silently fall back to the latest version after a failed lookup."""
-    if not target.specifier:
-        return project
-    spec = SpecifierSet(target.specifier)
-    latest = project["info"].get("version")
-    if latest and spec.contains(latest) and _pinned(spec):
-        return project
-    if "releases" not in project:
-        raise PyPIError("PyPI supplied no version history for this requirement")
-    selected = _select(project, spec)
+    Never silently fall back to the latest version after a failed lookup.
+    """
+    if index is None:
+        raise PyPIError("PyPI supplied no file list for this project")
+    files = parse_files(target.name, index["files"])
+    selected = choose_version(files, target, env)
+    if selected is None and target.hashes:
+        # Tell "wrong hash" apart from "no such version": check_release reports it.
+        selected = choose_version(files, replace(target, hashes=frozenset()), env)
     if selected is None:
         return None
-    if latest and Version(selected) == Version(latest):
-        return project
-    return client.get(target.name, selected)
+    latest = project["info"].get("version")
+    release = project
+    if not latest or Version(latest) != selected:
+        release = client.get(target.name, str(selected))
+        if release is None:
+            raise PyPIError("PyPI lists files for a release it has no metadata for")
+    return release, [_entry(f) for f in release_files(files, selected)]
+
+
+def _entry(file: ReleaseFile) -> dict:
+    """An index entry in the shape of PyPI's JSON API, which the checks read."""
+    return {
+        "filename": file["filename"],
+        "packagetype": "bdist_wheel" if file.wheel else "sdist",
+        "url": file["url"],
+        "size": file["size"],
+        "digests": {"sha256": file["sha256"]},
+        "yanked": file["yanked"],
+        "requires_python": file["requires_python"],
+        "upload_time_iso_8601": file["upload_time"],
+        "provenance": file["provenance"],
+    }
 
 
 def _ids(values: list) -> set[str]:
@@ -118,10 +129,11 @@ def advisories(release: dict) -> list[Finding]:
     return findings
 
 
-def check_release(target: Target, release: dict) -> tuple[list[Finding], list[dict]]:
+def check_release(
+    target: Target, release: dict, files: list[dict]
+) -> tuple[list[Finding], list[dict]]:
     """Limit archive selection to trusted hashes when the manifest supplies them."""
     findings = advisories(release)
-    files = release.get("urls", [])
     if release["info"].get("yanked") or (files and all(f.get("yanked") for f in files)):
         findings.append(
             Finding(

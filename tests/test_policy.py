@@ -5,11 +5,12 @@ import threading
 import time
 
 import pytest
-from pipsentry.policy import Verdict, gate_fails
+from conftest import simple_index
 
 from pipsentry import policy
 from pipsentry.cli import inspect_packages, main
 from pipsentry.models import Target
+from pipsentry.policy import Verdict, gate_fails
 from pipsentry.scoring import score_findings
 
 
@@ -138,7 +139,7 @@ class Registry:
         }
 
     def index(self, name):
-        return {"status": "active", "files": []}
+        return simple_index(name, {"1": [{}]})
 
     def fetched_at(self, name, version=None):
         return 1_700_000_000.0

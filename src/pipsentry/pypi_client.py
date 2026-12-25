@@ -249,6 +249,16 @@ class PyPIClient:
         )
         # Per thread, so parallel lookups cannot evict each other's project.
         self._local = threading.local()
+        # Results tied to a file digest. Kept apart so they cannot push out metadata.
+        self.analysis = (
+            DiskCache(
+                (cache_dir or default_root()) / "analysis",
+                max_bytes=2 * MAX_CACHE,
+                clock=lambda: _now(),
+            )
+            if ttl > 0
+            else None
+        )
         self._ages: dict[tuple[str, str | None], float] = {}
 
     @property

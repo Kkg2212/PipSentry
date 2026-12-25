@@ -6,6 +6,7 @@ import json
 import tarfile
 
 import pytest
+from conftest import simple_index
 
 from pipsentry.cli import inspect_packages, main
 from pipsentry.pypi_client import PyPIClient, PyPIError
@@ -88,10 +89,13 @@ def test_json_declared_at_is_relative_inside_working_directory(
 def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        source = b'print("never run")\n'
-        member = tarfile.TarInfo("fixture/setup.py")
-        member.size = len(source)
-        tar.addfile(member, io.BytesIO(source))
+        for name, source in {
+            "setup.py": b'print("never run")\n',
+            "PKG-INFO": b"Metadata-Version: 2.2\nName: requests\nVersion: 1\n",
+        }.items():
+            member = tarfile.TarInfo("fixture/" + name)
+            member.size = len(source)
+            tar.addfile(member, io.BytesIO(source))
     content = buffer.getvalue()
     metadata = {
         "info": {
@@ -104,9 +108,21 @@ def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
         "urls": [
             {
                 "packagetype": "sdist",
-                "filename": "a.tar.gz",
+                "filename": "requests-1.tar.gz",
                 "url": "https://files.pythonhosted.org/a",
                 "digests": {"sha256": hashlib.sha256(content).hexdigest()},
+            }
+        ],
+    }
+    [item] = metadata["urls"]
+    index = {
+        "meta": {"api-version": "1.4"},
+        "name": "requests",
+        "files": [
+            {
+                "filename": item["filename"],
+                "url": item["url"],
+                "hashes": item["digests"],
             }
         ],
     }
@@ -126,6 +142,8 @@ def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
 
     class Session:
         def get(self, url, **kwargs):
+            if url.startswith("https://pypi.org/simple/"):
+                return Response(json.dumps(index).encode())
             return Response(
                 json.dumps(metadata).encode()
                 if url.startswith("https://pypi.org/")
@@ -271,6 +289,9 @@ def test_registry_outage_still_reports_typosquat():
 class Registry:
     """Just enough PyPI metadata for the registry checks to pass quietly."""
 
+    def index(self, package):
+        return simple_index(package, self.get(package)["releases"])
+
     def get(self, package):
         return {
             "info": {
@@ -289,10 +310,10 @@ class Registry:
 
 def test_no_download_never_runs_static_analysis(monkeypatch):
     class Forbidden:
-        def __init__(self, client):
+        def __init__(self, client, **_):
             pass
 
-        def run(self, package, files=None):
+        def examine(self, files):
             raise AssertionError("archives must not be downloaded")
 
     monkeypatch.setattr("pipsentry.cli.StaticAnalysisCheck", Forbidden)
@@ -306,7 +327,7 @@ def test_no_download_never_runs_static_analysis(monkeypatch):
 def test_no_download_is_visible_in_every_output(monkeypatch, capsys):
     seen = []
 
-    def fake(packages, client, download=True):
+    def fake(packages, client, download=True, **_):
         seen.append(download)
         return {p: {"findings": [], "risk": score_findings([])} for p in packages}, []
 

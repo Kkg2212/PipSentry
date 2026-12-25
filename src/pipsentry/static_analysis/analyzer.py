@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import keyword
@@ -9,6 +10,7 @@ import logging
 import lzma
 import posixpath
 import re
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -22,6 +24,14 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from pipsentry.models import Finding
+from pipsentry.static_analysis.facts import (
+    NATIVE,
+    Examination,
+    Facts,
+    read_entry_points,
+    read_metadata,
+    shadowed,
+)
 from pipsentry.static_analysis.patterns import (
     BACKEND_ROLE,
     DATA_ROLE,
@@ -31,6 +41,7 @@ from pipsentry.static_analysis.patterns import (
     INSTALL_SCRIPTS,
     MODULE_ROLE,
     PTH_ROLE,
+    SCRIPT_ROLE,
     STARTUP_MODULES,
     STARTUP_ROLE,
     _pth_findings,
@@ -39,12 +50,15 @@ from pipsentry.static_analysis.patterns import (
     analyze_source,
     archive_relative,
     normalized_path,
+    script_findings,
 )
-from pipsentry.static_analysis.worker import inspect_archive
+from pipsentry.static_analysis.worker import examine_archive as inspect_archive
 
 if TYPE_CHECKING:
     import requests
 
+    from pipsentry.artifacts import Coverage
+    from pipsentry.environment import Environment
     from pipsentry.pypi_client import PyPIClient
 
 __all__ = [
@@ -317,6 +331,174 @@ def _importable(path: str, wheel: bool, packages: set[str]) -> bool:
     return wheel or len(parts) == 1 or posixpath.dirname(path) in packages
 
 
+def _build_requires(content: bytes) -> list[str]:
+    try:
+        document = tomllib.loads(content.decode("utf-8-sig"))
+    except (ValueError, RecursionError, OverflowError):
+        return []  # Reported by _build_findings.
+    requires = _table(document, "build-system").get("requires", [])
+    if not isinstance(requires, list):
+        return []
+    return [r[:1000] for r in requires if isinstance(r, str)][:200]
+
+
+# Shell, PowerShell, batch and JavaScript files. None of them run by themselves.
+SCRIPT_SUFFIXES = (
+    *(".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd", ".vbs"),
+    *(".js", ".mjs", ".cjs"),
+)
+_PYTHON_SCRIPT = re.compile(rb"#!.{0,200}python", re.IGNORECASE)
+
+
+class _Members:
+    """Everything in an archive that is not a Python module or build file."""
+
+    def __init__(self, facts: Facts, wheel: bool, guard):
+        self.facts, self.wheel, self.guard = facts, wheel, guard
+        self.bytecode: list[tuple[str, str]] = []
+        self.paths: set[str] = set()
+        self.project = ""
+
+    def _where(self, path: str) -> str:
+        relative = archive_relative(path)
+        return (_wheel_install_path(relative) or relative) if self.wheel else relative
+
+    def record(self, path: str, size: int, read: Reader) -> None:
+        if self.wheel and not self.project and "/" in path:
+            label = path.partition("/")[0]
+            self.project = re.sub(r"[-_.]+", "-", label.split("-")[0]).lower()
+        where = self._where(path)
+        self.facts.add_file(where, size, getattr(read, "crc", None))
+        self.paths.add(where.casefold())
+        if NATIVE.search(where):
+            self.facts.native.append(where)
+
+    def checksum(self, path: str, content: bytes) -> None:
+        """Tar members have no CRC-32, so compute one for files we read anyway."""
+        entry = self.facts.files.get(self._where(path))
+        if entry and entry[1] is None:
+            entry[1] = zlib.crc32(content)
+
+    def other(self, name: str, path: str, size: int, read: Reader) -> Iterator[Finding]:
+        relative = archive_relative(path)
+        first, _, rest = relative.partition("/")
+        command = self.wheel and first.endswith(".data") and rest.startswith("scripts/")
+        lowered = relative.lower()
+        if lowered.endswith(".pyc"):
+            yield from self._bytecode(name, relative, read)
+        elif relative.endswith(".start") and _loads_at_startup(path, self.wheel):
+            yield from self._start_file(name, relative, read(MAX_SOURCE + 1))
+        elif self.wheel and first.endswith(".dist-info") and rest == "METADATA":
+            self.facts.metadata = read_metadata(read(MAX_SOURCE), wheel=True)
+        elif self.wheel and first.endswith(".dist-info") and rest == "entry_points.txt":
+            yield from self._entry_points(name, read(MAX_SOURCE))
+        elif not self.wheel and relative == "PKG-INFO":
+            self.facts.metadata = read_metadata(read(MAX_SOURCE), wheel=False)
+        elif command or lowered.endswith(SCRIPT_SUFFIXES):
+            yield from self._script(name, rest, size, read, command)
+
+    def _script(self, name, rest, size, read, command) -> Iterator[Finding]:
+        if command:
+            installed = rest.removeprefix("scripts/")
+            self.facts.commands.append(installed)
+            if shadowed(installed, self.project):
+                yield _shadow_finding(installed, name)
+        content = read(MAX_SOURCE + 1)
+        if command and content.startswith((b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe")):
+            self.facts.native.append(rest)
+            return
+        if size > MAX_SOURCE or len(content) > MAX_SOURCE:
+            # Bundled JavaScript is often this big. A command that runs is not.
+            yield Finding(
+                "incomplete" if command else "oversized_data",
+                "Script over 2 MiB was not inspected.",
+                name,
+            )
+        elif command and (rest.endswith(".py") or _PYTHON_SCRIPT.match(content)):
+            yield from self.guard(
+                name, partial(_source_findings, content, name, SCRIPT_ROLE)
+            )
+        else:
+            yield from self.guard(
+                name, partial(script_findings, content, name, command)
+            )
+
+    def _start_file(
+        self, name: str, relative: str, content: bytes
+    ) -> Iterator[Finding]:
+        """PEP 829: each line names a function that Python 3.15 calls at startup."""
+        self.facts.startup_files.append(relative)
+        if len(content) > MAX_SOURCE:
+            yield Finding("incomplete", "Startup file size limit exceeded.", name)
+            return
+        text = content.decode("utf-8-sig", "replace")
+        for number, line in enumerate(text.splitlines(), 1):
+            line = line.strip()
+            if not re.fullmatch(r"[\w.]+:[\w.]+", line):
+                continue  # A comment, or a line that site.py rejects.
+            self.facts.startup.append(line)
+            yield Finding(
+                INSTALL_HOOK,
+                f"Startup file runs {line[:200]} each time Python 3.15+ starts",
+                name,
+                number,
+                line[:200],
+            )
+
+    def _entry_points(self, name: str, content: bytes) -> Iterator[Finding]:
+        try:
+            self.facts.entry_points = read_entry_points(content)
+        except ValueError as exc:
+            yield Finding("incomplete", str(exc), name)
+            return
+        for group in ("console_scripts", "gui_scripts"):
+            for command in self.facts.entry_points.get(group, {}):
+                self.facts.commands.append(command)
+                if shadowed(command, self.project):
+                    yield _shadow_finding(command, name)
+
+    def _bytecode(self, name: str, relative: str, read: Reader) -> Iterator[Finding]:
+        if "__pycache__/" not in relative:
+            self.bytecode.append((name, relative))
+            return
+        # PEP 552: hash-based and unchecked, so Python runs it even if it does not
+        # match the .py file beside it.
+        header = read(16)
+        if len(header) >= 8 and int.from_bytes(header[4:8], "little") == 1:
+            yield Finding(
+                "unchecked_bytecode",
+                "Python runs this cached bytecode without comparing it to its source",
+                name,
+            )
+
+    def finish(self, packages: set[str], sources: bool) -> Iterator[Finding]:
+        for name, relative in self.bytecode:
+            source = self._where(normalized_path(name))[:-1].casefold()
+            folder = posixpath.dirname(normalized_path(name))
+            if source not in self.paths and (self.wheel or folder in packages):
+                yield Finding(
+                    "bytecode_only",
+                    "Importable module has bytecode but no source to inspect",
+                    name,
+                )
+        native = self.facts.native
+        if native and (self.wheel or sources):
+            shown = ", ".join(native[:3]) + (" and others" if len(native) > 3 else "")
+            yield Finding(
+                "native_code",
+                f"{len(native)} native file(s) were not inspected: {shown[:600]}",
+            )
+
+
+def _shadow_finding(command: str, name: str) -> Finding:
+    return Finding(
+        "shadowed_command",
+        f"Installs a command named {command[:100]}, which takes the place of a "
+        "well-known tool",
+        name,
+    )
+
+
 # One file in a big project that Python can't parse is normal (Django ships a
 # test file with a deliberate syntax error). Beyond this share of files, or for
 # setup.py, we're probably missing real code and the scan counts as incomplete.
@@ -360,7 +542,9 @@ def _call(name: str, analyse: Callable[[], Iterable[Finding]]) -> list[Finding]:
     return list(analyse())
 
 
-def analyze_tar(path: Path, *, guard=_call) -> list[Finding]:
+def analyze_tar(
+    path: Path, *, guard=_call, facts: Facts | None = None
+) -> list[Finding]:
     """Inspect the .py and .pth files of a .tar.gz without extracting it."""
     try:
         scripts = _tar_scripts(path)
@@ -369,7 +553,9 @@ def analyze_tar(path: Path, *, guard=_call) -> list[Finding]:
             # "r|" is streaming mode: members are read in order and the
             # decompressed archive is never held in memory as a whole.
             with tarfile.open(fileobj=stream, mode="r|") as archive:
-                return _inspect_files(_tar_files(archive), scripts=scripts, guard=guard)
+                return _inspect_files(
+                    _tar_files(archive), scripts=scripts, guard=guard, facts=facts
+                )
     except _LimitExceeded as exc:
         return [Finding("incomplete", str(exc))]
     except (
@@ -388,7 +574,14 @@ def analyze_tar(path: Path, *, guard=_call) -> list[Finding]:
         ]
 
 
-def analyze_wheel(path: Path, label: str = "", *, guard=_call) -> list[Finding]:
+def analyze_wheel(
+    path: Path,
+    label: str = "",
+    *,
+    guard=_call,
+    facts: Facts | None = None,
+    only: frozenset[str] | None = None,
+) -> list[Finding]:
     """Inspect the .py and .pth files of a wheel (a zip file) without extracting it.
 
     Wheel paths don't include the version, so ``label`` (the wheel's file name)
@@ -399,10 +592,11 @@ def analyze_wheel(path: Path, label: str = "", *, guard=_call) -> list[Finding]:
         with zipfile.ZipFile(path) as archive:
             scripts = NO_SCRIPTS if label else _zip_scripts(archive)
             return _inspect_files(
-                _zip_files(archive, label),
+                _zip_files(archive, label, only),
                 wheel=bool(label),
                 scripts=scripts,
                 guard=guard,
+                facts=facts,
             )
     except _LimitExceeded as exc:
         return [Finding("incomplete", str(exc))]
@@ -439,9 +633,9 @@ def _tar_files(archive: tarfile.TarFile) -> Iterator[tuple[str, int, Reader | _L
     for index, member in enumerate(archive):
         if index >= MAX_MEMBERS:
             raise _LimitExceeded("Archive contains too many entries.")
-        if not _selected(member.name):
-            continue
         if member.issym() or member.islnk():
+            if not _selected(member.name):
+                continue
             # pip extracts links, so a link named setup.py runs another file.
             yield member.name, 0, _Link(member.linkname, member.islnk())
         elif member.isfile():
@@ -457,7 +651,7 @@ def _tar_files(archive: tarfile.TarFile) -> Iterator[tuple[str, int, Reader | _L
 
 
 def _zip_files(
-    archive: zipfile.ZipFile, label: str
+    archive: zipfile.ZipFile, label: str, only: frozenset[str] | None = None
 ) -> Iterator[tuple[str, int, Reader]]:
     """Yield (name, size, read) for source files in a zip archive.
 
@@ -468,7 +662,7 @@ def _zip_files(
         raise _LimitExceeded("Archive contains too many entries.")
     prefix = f"{label}/" if label else ""
     for entry in entries:
-        if entry.is_dir() or not _selected(entry.filename, not label):
+        if entry.is_dir() or (only is not None and entry.filename not in only):
             continue
 
         # The size in the zip header can lie, so reading is capped as well.
@@ -476,6 +670,7 @@ def _zip_files(
             with archive.open(entry) as stream:
                 return stream.read(limit)
 
+        read.crc = entry.CRC
         yield prefix + entry.filename, entry.file_size, read
 
 
@@ -529,6 +724,7 @@ def _inspect_files(
     wheel: bool = False,
     scripts: BuildScripts = NO_SCRIPTS,
     guard=_call,
+    facts: Facts | None = None,
 ) -> list[Finding]:
     """Consume results as a stream. Cap every category, including parse errors.
 
@@ -548,6 +744,8 @@ def _inspect_files(
     import_time: list[Finding] = []
     unsafe = None
     duplicate = None
+    facts = Facts() if facts is None else facts
+    members = _Members(facts, wheel, guard)
 
     def keep(finding: Finding) -> None:
         check = finding.check
@@ -559,6 +757,13 @@ def _inspect_files(
         for name, size, read in files:
             if len(name) > 2048:
                 raise _LimitExceeded("Archive member path is too long.")
+            path = normalized_path(name)
+            if not isinstance(read, _Link):
+                members.record(path, size, read)
+            if not _selected(name, not wheel):
+                for finding in members.other(name, path, size, read):
+                    keep(finding)
+                continue
             slashed = name.replace("\\", "/")
             if (
                 slashed.startswith("/")
@@ -567,7 +772,6 @@ def _inspect_files(
                 or re.search(r"(^|/)[a-zA-Z]:/", slashed)
             ):
                 unsafe = unsafe or name
-            path = normalized_path(name)
             key = path.casefold()
             if key in seen:
                 duplicate = duplicate or name
@@ -599,11 +803,14 @@ def _inspect_files(
             total += len(content)
             if total > MAX_TOTAL:
                 raise _TooLarge()
+            members.checksum(path, content)
             if not wheel and _build_config(path):
+                facts.build_requires = _build_requires(content)
                 for finding in _build_findings(content, name):
                     keep(finding)
                 continue
             if role == PTH_ROLE:
+                facts.startup_files.append(archive_relative(path))
                 for finding in guard(name, partial(_pth_findings, content, name)):
                     if finding.check == "unreadable_source":
                         finding = replace(finding, check="incomplete")
@@ -685,6 +892,8 @@ def _inspect_files(
                 duplicate,
             )
         )
+    for finding in members.finish(packages, bool(sources)):
+        keep(finding)
     unreadable_count = counts.pop("unreadable_source", 0)
     if unreadable_count:
         # A small number of broken fixtures should not block a large package.
@@ -707,13 +916,14 @@ def _inspect_files(
     return findings
 
 
-def pick_archives(files: list[dict]) -> list[dict]:
-    """Choose which files of the selected release to inspect.
+def pick_archives(files: list[dict], env: Environment | None = None) -> list[dict]:
+    """Choose which files of the selected release to read in full.
 
     The sdist matters because its setup.py runs during ``pip install``. The
     wheel matters because it's what pip usually installs, and nothing forces it
-    to contain the same code as the sdist. Of several wheels we take the
-    smallest, which is normally the pure-Python one.
+    to contain the same code as the sdist. ``env`` picks the wheel pip would
+    install there. Without one, or if none fits, take the smallest, which is
+    normally the pure-Python one.
     """
     named = [item for item in files if isinstance(item.get("filename"), str)]
     sdists = [
@@ -732,8 +942,14 @@ def pick_archives(files: list[dict]) -> list[dict]:
         sdists,
         key=lambda f: (bool(f.get("yanked")), not f["filename"].endswith(".tar.gz")),
     )[:1]
+
+    def preference(item: dict) -> tuple:
+        rank = env.wheel_rank(item["filename"]) if env else None
+        fits = (rank is None, rank or 0)
+        return bool(item.get("yanked")), fits, _declared_size(item), item["filename"]
+
     if wheels:
-        wheel = min(wheels, key=lambda f: (bool(f.get("yanked")), _declared_size(f)))
+        wheel = min(wheels, key=preference)
         # A huge wheel (pytorch, tensorflow) only gets picked when there's nothing
         # else, and then _inspect reports it as too big without downloading it.
         if _declared_size(wheel) <= MAX_ARCHIVE or not chosen:
@@ -758,16 +974,34 @@ def _fingerprint(finding: Finding) -> tuple:
     return finding.check, path.removeprefix("src/"), finding.line, finding.snippet
 
 
-class StaticAnalysisCheck:
-    """Download the selected sdist and wheel from PyPI and inspect them as data."""
+@functools.cache
+def engine_version() -> str:
+    """Changes whenever the analysis code or the parser does, to retire old results."""
+    digest = hashlib.sha256(sys.version.encode())
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
 
-    def __init__(self, client: PyPIClient, session: requests.Session | None = None):
+
+class StaticAnalysisCheck:
+    """Download the files of a release from PyPI and inspect them as data."""
+
+    def __init__(
+        self,
+        client: PyPIClient,
+        session: requests.Session | None = None,
+        *,
+        env: Environment | None = None,
+        all_wheels: bool = False,
+    ):
         from pipsentry.http import Transport
 
         self.client = client
+        self.env, self.all_wheels = env, all_wheels
         # Share connections and pacing with the client unless a test supplies its own.
         shared = getattr(client, "transport", None)
         self.transport = Transport(session) if session or not shared else shared
+        self.cache = getattr(client, "analysis", None)
 
     def run(self, package: str, files: list[dict] | None = None) -> list[Finding]:
         """Return static findings, or ``incomplete`` when something couldn't be read."""
@@ -776,50 +1010,112 @@ class StaticAnalysisCheck:
             if data is None:
                 return []
             files = data.get("urls", [])
-        archives = pick_archives(files)
+        return self.examine(files)[0]
+
+    def examine(self, files: list[dict]) -> tuple[list[Finding], Coverage]:
+        """Findings for every file of a release, and how far each was covered."""
+        from pipsentry.artifacts import Artifact, Coverage, WheelComparison
+
+        coverage = Coverage()
+        archives = pick_archives(files, self.env)
         if not archives:
             return [
                 Finding(
                     "incomplete",
                     "No eligible source distribution or wheel to inspect for this release.",
                 )
-            ]
-        findings = self._inspect(archives[0])
-        if len(archives) == 2:
+            ], coverage
+        chosen = list(archives)
+        others = [
+            f
+            for f in files
+            if f.get("packagetype") == "bdist_wheel" and f not in archives
+        ]
+        if self.all_wheels:
+            chosen, others = chosen + others, []
+        findings: list[Finding] = []
+        seen: set[tuple] = set()
+
+        def add(items: list[Finding]) -> None:
             # Most wheels hold the same code as the sdist. Only report what the
             # wheel adds, which is the interesting part anyway.
-            seen = {_fingerprint(finding) for finding in findings}
-            findings += [
-                finding
-                for finding in self._inspect(archives[1])
-                if finding.file is None or _fingerprint(finding) not in seen
-            ]
-        elif archives[0]["packagetype"] == "sdist" and any(
-            f.get("packagetype") == "bdist_wheel" for f in files
-        ):
+            new = [f for f in items if f.file is None or _fingerprint(f) not in seen]
+            seen.update(_fingerprint(f) for f in new)
+            findings.extend(f for f in new if f not in findings)
+
+        primary = None
+        for item in chosen:
+            examination = self._inspect(item)
+            problem = next(
+                (
+                    f.reason
+                    for f in examination.findings
+                    if f.check in ("incomplete", "hash_mismatch") and f.file is None
+                ),
+                None,
+            )
+            status = "skipped" if problem else "inspected"
+            coverage.artifacts.append(Artifact.of(item, status, problem))
+            kind = "sdist" if item.get("packagetype") == "sdist" else "wheel"
+            coverage.facts.setdefault(kind, examination.facts)
+            if kind == "wheel" and primary is None:
+                primary = item
+            add(examination.findings)
+        if others and primary is None:
             findings.append(
                 Finding(
                     "skipped_wheel", "No wheel within the size limit could be selected."
                 )
             )
-        return findings
+            coverage.artifacts += [
+                Artifact.of(f, "skipped", "Over the download size limit.")
+                for f in others
+            ]
+        elif others:
+            comparison = WheelComparison(
+                self.transport,
+                self.cache,
+                lambda path, label, only: inspect_archive(path, label, only),
+            )
+            extra, records = comparison.run(primary, coverage.facts["wheel"], others)
+            add(extra)
+            coverage.artifacts += records
+            findings.append(
+                Finding(
+                    "wheels_compared",
+                    f"{len(others)} wheel(s) for other environments were compared by "
+                    "file list, not read in full. Use --all-wheels to read them.",
+                )
+            )
+        return findings, coverage
 
-    def _inspect(self, item: dict) -> list[Finding]:
+    def _inspect(self, item: dict) -> Examination:
+        """A result for the same bytes and analyzer is reused."""
+        from pipsentry.artifacts import cached
+
+        digest = (item.get("digests") or {}).get("sha256")
+        if not isinstance(digest, str):
+            return self._download_and_inspect(item)
+        return cached(self.cache, item, lambda: self._download_and_inspect(item))
+
+    def _download_and_inspect(self, item: dict) -> Examination:
         """Download one file into a temporary folder, verify it, then analyse it."""
         from pipsentry.http import FetchError
 
         filename = item["filename"]
         if not filename.isprintable() or any(c in filename for c in "/\\:@?#"):
-            return [Finding("incomplete", "Invalid archive filename.")]
+            return Examination([Finding("incomplete", "Invalid archive filename.")])
         if isinstance(item.get("size"), int) and item["size"] > MAX_ARCHIVE:
             megabytes = item["size"] // (1024 * 1024)
             limit = MAX_ARCHIVE // (1024 * 1024)
-            return [
-                Finding(
-                    "incomplete",
-                    f"{filename} is {megabytes} MiB, over the {limit} MiB download limit.",
-                )
-            ]
+            return Examination(
+                [
+                    Finding(
+                        "incomplete",
+                        f"{filename} is {megabytes} MiB, over the {limit} MiB download limit.",
+                    )
+                ]
+            )
         try:
             url = item.get("url", "")
             parsed = urlparse(url)
@@ -833,23 +1129,27 @@ class StaticAnalysisCheck:
                 or not isinstance(digest, str)
                 or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)
             ):
-                return [
-                    Finding("incomplete", "Download URL or SHA-256 digest is invalid")
-                ]
+                return Examination(
+                    [Finding("incomplete", "Download URL or SHA-256 digest is invalid")]
+                )
             with tempfile.TemporaryDirectory(prefix="pipsentry-") as directory:
                 target = Path(directory) / "download"
                 logger.info("Downloading %s for static analysis", filename)
                 sha256 = self._download(url, target)
                 if sha256 != digest.lower():
-                    return [
-                        Finding(
-                            "hash_mismatch",
-                            f"SHA-256 of {filename} does not match PyPI",
-                        )
-                    ]
+                    return Examination(
+                        [
+                            Finding(
+                                "hash_mismatch",
+                                f"SHA-256 of {filename} does not match PyPI",
+                            )
+                        ]
+                    )
                 return inspect_archive(target, filename)
         except (_LimitExceeded, FetchError) as exc:
-            return [Finding("incomplete", f"Could not inspect {filename}: {exc}")]
+            return Examination(
+                [Finding("incomplete", f"Could not inspect {filename}: {exc}")]
+            )
         except (
             OSError,
             ValueError,
@@ -857,11 +1157,14 @@ class StaticAnalysisCheck:
             AttributeError,
         ) as exc:
             # Transport and URL parser errors can include credentials or tokens.
-            return [
-                Finding(
-                    "incomplete", f"Could not inspect {filename}: {type(exc).__name__}"
-                )
-            ]
+            return Examination(
+                [
+                    Finding(
+                        "incomplete",
+                        f"Could not inspect {filename}: {type(exc).__name__}",
+                    )
+                ]
+            )
 
     def _download(self, url: str, target: Path) -> str:
         """Save ``url`` to ``target``, capped at MAX_ARCHIVE. Returns its SHA-256."""
@@ -891,36 +1194,40 @@ class StaticAnalysisCheck:
 def analyze_local(
     path: Path, expected: str | None = None
 ) -> tuple[list[Finding], str | None]:
+    examination, digest = examine_local(path, expected)
+    return examination.findings, digest
+
+
+def examine_local(
+    path: Path, expected: str | None = None
+) -> tuple[Examination, str | None]:
     """Inspect a bounded private snapshot so the bytes checked match the digest."""
+
+    def problem(check: str, reason: str) -> Examination:
+        return Examination([Finding(check, reason)])
+
     try:
         if path.is_symlink() or not path.is_file():
-            return [Finding("incomplete", "Expected a regular archive file.")], None
+            return problem("incomplete", "Expected a regular archive file."), None
         if path.stat().st_size > MAX_ARCHIVE:
-            return [Finding("incomplete", "Local archive size limit exceeded.")], None
+            return problem("incomplete", "Local archive size limit exceeded."), None
         with tempfile.TemporaryDirectory(prefix="pipsentry-") as directory:
             target = Path(directory) / "archive"
             checksum = hashlib.sha256()
             with path.open("rb") as source, target.open("wb") as output:
                 while chunk := source.read(65536):
                     if output.tell() + len(chunk) > MAX_ARCHIVE:
-                        return [
-                            Finding("incomplete", "Local archive size limit exceeded.")
-                        ], None
+                        return problem(
+                            "incomplete", "Local archive size limit exceeded."
+                        ), None
                     output.write(chunk)
                     checksum.update(chunk)
             digest = checksum.hexdigest()
             if expected and digest != expected.lower():
-                return [
-                    Finding(
-                        "hash_mismatch",
-                        "Local file does not match the expected SHA-256.",
-                    )
-                ], digest
-            findings = inspect_archive(target, path.name)
-            return findings, digest
+                return problem(
+                    "hash_mismatch", "Local file does not match the expected SHA-256."
+                ), digest
+            return inspect_archive(target, path.name), digest
     except OSError as exc:
-        return [
-            Finding(
-                "incomplete", f"Could not read local archive ({type(exc).__name__})."
-            )
-        ], None
+        reason = f"Could not read local archive ({type(exc).__name__})."
+        return problem("incomplete", reason), None

@@ -2,6 +2,7 @@
 
 import gzip
 import io
+import json
 import tarfile
 import zipfile
 
@@ -218,7 +219,8 @@ def test_worker_never_loads_modules_installed_beside_it(tmp_path):
         check=True,
         env=worker._environment(),
     )
-    assert result.stdout.splitlines()[-1] == b'["done", []]'
+    kind, value = json.loads(result.stdout.splitlines()[-1])
+    assert kind == "done" and value["findings"] == []
     assert not marker.exists()
 
 

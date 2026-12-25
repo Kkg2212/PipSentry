@@ -10,6 +10,7 @@ import pytest
 from pipsentry.cli import main
 from pipsentry.scoring import score_findings
 from pipsentry.static_analysis import analyzer, worker
+from pipsentry.static_analysis.facts import Examination
 from pipsentry.static_analysis.patterns import analyze_pth, analyze_source
 
 
@@ -262,7 +263,7 @@ def test_strict_rejects_disabled_checks_before_network_access(option, monkeypatc
 
 def test_skipped_large_wheel_is_visible_alongside_sdist(monkeypatch):
     check = analyzer.StaticAnalysisCheck(None)
-    monkeypatch.setattr(check, "_inspect", lambda _: [])
+    monkeypatch.setattr(check, "_inspect", lambda _: Examination([]))
     files = [
         {"packagetype": "sdist", "filename": "p-1.tar.gz", "size": 10},
         {

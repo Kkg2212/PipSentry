@@ -3,11 +3,14 @@
 import json
 
 import pytest
+from conftest import simple_index
 
 from pipsentry.checks.releases import advisories, check_release, select_release
 from pipsentry.cli import main
+from pipsentry.environment import Environment
 from pipsentry.models import Target
 from pipsentry.pypi_client import PyPIError
+from pipsentry.static_analysis.facts import Examination
 
 
 def release(version, **fields):
@@ -45,6 +48,9 @@ class Registry:
             },
         )
 
+    def index(self, name):
+        return simple_index("example", self.project["releases"])
+
     def get(self, name, version=None):
         self.calls.append((name, version))
         if version is None:
@@ -79,15 +85,30 @@ class Registry:
 )
 def test_select_release(spec, expected):
     registry = Registry()
-    result = select_release(registry.project, Target("example", spec), registry)
-    assert (result["info"]["version"] if result else None) == expected
+    result = select_release(
+        registry.project,
+        registry.index("example"),
+        Target("example", spec),
+        registry,
+        Environment.current(),
+    )
+    assert (result[0]["info"]["version"] if result else None) == expected
+    assert not result or [f["filename"] for f in result[1]] == [
+        f"example-{expected}.tar.gz"
+    ]
     if expected is None or expected == "2.0":
         assert not registry.calls
 
 
 def test_missing_history_is_not_a_clean_scan():
     with pytest.raises(PyPIError):
-        select_release(release("2.0"), Target("example", "<2"), Registry())
+        select_release(
+            release("2.0"),
+            None,
+            Target("example", "<2"),
+            Registry(),
+            Environment.current(),
+        )
 
 
 def test_alias_groups_merge_transitively_and_omit_withdrawn_advisories():
@@ -131,7 +152,7 @@ def test_hashes_limit_eligible_downloads(hashes, expected):
     data = release("1.0")
     data["urls"].append({"digests": {"sha256": "c" * 64}})
     target = Target("example", "==1", frozenset(v * 64 for v in hashes))
-    signals, files = check_release(target, data)
+    signals, files = check_release(target, data, data["urls"])
     assert [f.check for f in signals] == expected
     assert files == ([data["urls"][0]] if "a" in hashes else [])
 
@@ -147,7 +168,16 @@ def test_hashes_limit_eligible_downloads(hashes, expected):
 def test_cli_risky_pins(monkeypatch, capsys, spec, signal):
     monkeypatch.setattr("pipsentry.cli.PyPIClient", Registry)
     assert (
-        main(["check", "example" + spec, "--json", "--no-download", "--fail-on-high"])
+        main(
+            [
+                "check",
+                "example" + spec,
+                "--json",
+                "--no-download",
+                "--no-deps",
+                "--fail-on-high",
+            ]
+        )
         == 1
     )
     report = json.loads(capsys.readouterr().out)["packages"]["example"]
@@ -169,7 +199,19 @@ def test_scan_preserves_distinct_platform_pins_and_locations(
     else:
         path.write_text("[project]\ndependencies = " + json.dumps(deps, indent=2))
     monkeypatch.setattr("pipsentry.cli.PyPIClient", Registry)
-    assert main(["scan", str(path), "--json", "--no-download", "--fail-on-high"]) == 1
+    assert (
+        main(
+            [
+                "scan",
+                str(path),
+                "--json",
+                "--no-download",
+                "--no-deps",
+                "--fail-on-high",
+            ]
+        )
+        == 1
+    )
     data = json.loads(capsys.readouterr().out)
     assert set(data["packages"]) == {"Example==1.0", "Example==2.0"}
     for i, (label, report) in enumerate(data["packages"].items(), 1):
@@ -188,17 +230,17 @@ def test_only_the_pinned_and_matching_archive_is_inspected(
     monkeypatch.setattr("pipsentry.cli.PyPIClient", Registry)
     monkeypatch.setattr(
         "pipsentry.cli.StaticAnalysisCheck._inspect",
-        lambda self, item: selected.append(item["filename"]) or [],
+        lambda self, item: selected.append(item["filename"]) or Examination([]),
     )
-    assert main(["scan", str(path), "--json"]) == 0
+    assert main(["scan", str(path), "--json", "--no-deps"]) == 0
     assert selected == ["example-1.1.tar.gz"]
     path.write_text("example==1.1 --hash=sha256:" + "f" * 64 + "\n")
-    assert main(["scan", str(path), "--json"]) == 1
+    assert main(["scan", str(path), "--json", "--no-deps"]) == 1
     assert selected == ["example-1.1.tar.gz"]
 
 
 def test_no_download_scope_in_sarif(monkeypatch, capsys):
     monkeypatch.setattr("pipsentry.cli.PyPIClient", Registry)
-    assert main(["check", "example", "--no-download", "--sarif"]) == 0
+    assert main(["check", "example", "--no-download", "--no-deps", "--sarif"]) == 0
     run = json.loads(capsys.readouterr().out)["runs"][0]
     assert run["invocations"][0]["properties"]["source_checked"] is False

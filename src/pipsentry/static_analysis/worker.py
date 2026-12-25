@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pipsentry.models import Finding
+    from pipsentry.static_analysis.facts import Examination
 
 WALL_SECONDS = 180  # One archive, including restarts.
 CPU_SECONDS = 150
@@ -37,13 +38,31 @@ def _environment() -> dict[str, str]:
     return {name: os.environ[name] for name in keep if name in os.environ}
 
 
+def examine_archive(
+    path: Path, label: str, only: Iterable[str] | None = None
+) -> Examination:
+    """Findings and facts. ``only`` limits a wheel to the named members."""
+    names = None if only is None else json.dumps(sorted(only)).encode()
+    return _run(str(path.resolve()), label, names)
+
+
 def inspect_archive(path: Path, label: str) -> list[Finding]:
-    return _run(str(path.resolve()), label)
+    return examine_archive(path, label).findings
+
+
+def list_wheels(paths: list[Path]) -> list[list[list]]:
+    """[name, size, CRC-32, offset, packed size] for each member of each wheel.
+
+    An unreadable wheel gives an empty list, which no real wheel has.
+    """
+    batch = json.dumps([str(p.resolve()) for p in paths]).encode()
+    facts = _run("--list", "Wheel listing", batch).facts
+    return facts.listings or [[] for _ in paths]
 
 
 def inspect_sources(batch: bytes) -> list[Finding]:
     """Parse bounded local source snapshots without giving the worker file access instructions."""
-    return _run("--sources", "Python source batch", batch)
+    return _run("--sources", "Python source batch", batch).findings
 
 
 class _Progress:
@@ -52,7 +71,7 @@ class _Progress:
     def __init__(self, output: bytes | None):
         self.current: tuple[int, str] | None = None
         self.findings: list[dict] = []
-        self.result: list[dict] | None = None
+        self.result: dict | None = None
         for line in (output or b"").splitlines():
             try:
                 kind, value = json.loads(line)
@@ -67,9 +86,10 @@ class _Progress:
                 self.result = value
 
 
-def _run(target: str, label: str, batch: bytes | None = None) -> list[Finding]:
+def _run(target: str, label: str, batch: bytes | None = None) -> Examination:
     """Launch a clean interpreter without user site packages or PYTHONPATH."""
     from pipsentry.models import Finding
+    from pipsentry.static_analysis.facts import Examination, Facts
 
     skipped: dict[int, str] = {}
     deadline = time.monotonic() + WALL_SECONDS
@@ -95,7 +115,10 @@ def _run(target: str, label: str, batch: bytes | None = None) -> list[Finding]:
                 )
                 progress = _Progress(completed.stdout)
                 if progress.result is not None:
-                    return [Finding(**item) for item in progress.result]
+                    return Examination(
+                        [Finding(**item) for item in progress.result["findings"]],
+                        Facts(**progress.result["facts"]),
+                    )
                 break
             except subprocess.TimeoutExpired as exc:
                 progress = _Progress(exc.stdout)
@@ -121,7 +144,7 @@ def _run(target: str, label: str, batch: bytes | None = None) -> list[Finding]:
         if name not in known
     ]
     found = [Finding(**item) for item in progress.findings]
-    return [*found, *gaps, Finding("incomplete", problem, label)]
+    return Examination([*found, *gaps, Finding("incomplete", problem, label)])
 
 
 def _limits() -> None:
@@ -248,20 +271,44 @@ def main() -> None:
     _limits()
     _load_package()
     from pipsentry.static_analysis.analyzer import analyze_tar, analyze_wheel
+    from pipsentry.static_analysis.facts import Facts
 
+    facts = Facts()
     target, name = sys.argv[1:3]
     seconds, skipped = sys.argv[3:5] or (FILE_SECONDS, "")
     skip = frozenset(map(int, filter(None, skipped.split(","))))
     guard = Guard(float(seconds), skip)
     if target == "--sources":
         findings = _source_batch(guard)
+    elif target == "--list":
+        findings = []
+        facts.listings = [_listing(p) for p in json.loads(sys.stdin.buffer.read())]
     elif name.lower().endswith(".whl"):
-        findings = analyze_wheel(Path(target), name, guard=guard)
+        only = json.loads(sys.stdin.buffer.read() or b"null")
+        only = None if only is None else frozenset(only)
+        findings = analyze_wheel(
+            Path(target), name, guard=guard, facts=facts, only=only
+        )
     elif name.lower().endswith(".zip"):
-        findings = analyze_wheel(Path(target), guard=guard)
+        findings = analyze_wheel(Path(target), guard=guard, facts=facts)
     else:
-        findings = analyze_tar(Path(target), guard=guard)
-    guard.send("done", [asdict(f) for f in findings])
+        findings = analyze_tar(Path(target), guard=guard, facts=facts)
+    findings = [asdict(f) for f in findings]
+    guard.send("done", {"findings": findings, "facts": asdict(facts)})
+
+
+def _listing(path: str) -> list[list]:
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return [
+                [e.filename, e.file_size, e.CRC, e.header_offset, e.compress_size]
+                for e in archive.infolist()
+                if not e.is_dir()
+            ]
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError):
+        return []
 
 
 if __name__ == "__main__":

@@ -27,6 +27,11 @@ WEIGHTS = {
     "decoded_execution": 60,
     # Downloaded code executed, or a download-and-run shell command at install.
     "remote_execution": 70,
+    # An installed command takes the name of pip, git, python and so on.
+    "shadowed_command": 70,
+    # Python would run bytecode that has no source, or that it never checks.
+    "bytecode_only": 40,
+    "unchecked_bytecode": 40,
     "shell_download": 20,
     "unsafe_archive_path": 70,
     "duplicate_source": 60,
@@ -49,6 +54,10 @@ WEIGHTS = {
     "skipped_wheel": 0,
     # A big module that holds only literal data. Named, but not a failure.
     "oversized_data": 0,
+    # Other platforms' wheels were compared, not read in full.
+    "wheels_compared": 0,
+    # Compiled code is named, never analysed.
+    "native_code": 0,
     # Nothing to parse: stubs, meta-packages, compiled-only wheels.
     "no_python_code": 0,
 }
@@ -59,6 +68,8 @@ PARTIAL_SIGNALS = {
     "no_python_code",
     "linked_source",
     "oversized_data",
+    "native_code",
+    "wheels_compared",
 }
 
 

@@ -30,6 +30,7 @@ BACKEND_ROLE = "backend"  # an in-tree PEP 517 backend, imported to run the buil
 STARTUP_ROLE = "startup"  # sitecustomize.py and usercustomize.py in site-packages
 PTH_ROLE = "pth"  # an executable line of a .pth file
 MODULE_ROLE = "module"
+SCRIPT_ROLE = "script"  # an installed command, run when someone types its name
 DATA_ROLE = "data"  # never run by Python, such as a .pth file inside a package
 # Build scripts at the top of a source archive that run without being imported.
 # pdm-backend runs pdm_build.py whenever it exists; others are declared in
@@ -226,6 +227,40 @@ SHELL_DOWNLOAD_COMMAND = re.compile(
     r"|\bmshta(?:\.exe)?\s+https?:",
     re.IGNORECASE,
 )
+# JavaScript that decodes a string and runs it.
+SCRIPT_DECODE = re.compile(
+    r"\b(?:eval|Function)\s*\(\s*(?:atob|Buffer\.from)\s*\(", re.IGNORECASE
+)
+
+
+def script_findings(
+    content: bytes, filename: str, installed: bool = False
+) -> Iterator[Finding]:
+    """Download-and-run or decode-and-run lines in shell, JavaScript or PowerShell."""
+    utf16 = content.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = content.decode("utf-16" if utf16 else "utf-8", "replace")
+    lowered = text.lower()
+    if not any(word in lowered for word in (*_SHELL_WORDS, "atob", "buffer.from")):
+        return
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("#", "//", "::", "rem ", "REM ")):
+            continue
+        # Minified files hold everything on one line.
+        for start in range(0, len(line), 100_000):
+            part = line[start : start + 100_400]
+            if SHELL_DOWNLOAD_COMMAND.search(part) or SCRIPT_DECODE.search(part):
+                yield Finding(
+                    REMOTE_EXEC if installed else SHELL_DOWNLOAD,
+                    "Installed command downloads or decodes code and runs it"
+                    if installed
+                    else "Bundled script downloads or decodes code and runs it",
+                    filename,
+                    number,
+                    line[:200].strip(),
+                )
+                break
+
+
 # Folders and files that are not imported when the installed package is used.
 SUPPORT_PARTS = {
     "test",
@@ -816,7 +851,9 @@ def _source_findings(
                 text = text.decode("latin-1")
             for kind, reason in _string_reasons(text, id(node) in expressions):
                 # A download-and-run command is decisive where it runs unasked.
-                if kind == SHELL_DOWNLOAD and (install or startup):
+                if kind == SHELL_DOWNLOAD and (
+                    install or startup or role == SCRIPT_ROLE
+                ):
                     kind = REMOTE_EXEC
                 reasons.append((kind, reason))
         line = getattr(node, "lineno", None)
