@@ -163,6 +163,9 @@ _PLAIN = words(
     super object
     """
 )
+_UNPICKLE = frozenset(
+    {"pickle.loads", "pickle.load", "dill.loads", "cloudpickle.loads", "_pickle.loads"}
+)
 _BUILTIN_NAMES = frozenset(dir(__import__("builtins")))
 
 
@@ -302,6 +305,27 @@ _RELEVANT = re.compile(
 
 # A gap in generated code that is filled with the content of a file or a reply.
 _FILE_GAP = re.compile(r"\bopen\(|\bread(?:_text|_bytes|lines?)?\(|\brecv\(|\binput\(")
+
+
+_OPERATORS = {
+    "Add": "add",
+    "Sub": "sub",
+    "Mult": "mul",
+    "Div": "truediv",
+    "FloorDiv": "floordiv",
+    "Mod": "mod",
+    "Pow": "pow",
+    "LShift": "lshift",
+    "RShift": "rshift",
+    "BitAnd": "and",
+    "BitOr": "or",
+    "BitXor": "xor",
+    "MatMult": "matmul",
+}
+# Functions that Python calls by itself once they are stored here.
+_HOOKS = frozenset(
+    {"sys.excepthook", "sys.unraisablehook", "sys.displayhook", "threading.excepthook"}
+)
 
 
 class _OutOfSteps(Exception):
@@ -580,6 +604,10 @@ class Flow:
                 result = child
             else:
                 result = None
+        if result is None and self.written:
+            for path, taints in self.written.items():
+                if path.endswith((f"/{parts[0]}.py", f"/{parts[0]}/__init__.py")):
+                    self.rules.executes(taints, frame, node)
         return result if result is not None else Value(ref=name)
 
     def enter(self, frame: Frame, node: ast.AST) -> None:
@@ -637,6 +665,8 @@ class Flow:
         elif isinstance(target, ast.Attribute):
             for owner in each(self.ev(target.value, frame)):
                 self.set_attribute(owner, target.attr, value)
+                if f"{owner.ref}.{target.attr}" in _HOOKS:
+                    self.call(value, [], {}, frame, node)
         elif isinstance(target, ast.Subscript):
             owner = self.ev(target.value, frame)
             key = self.ev(target.slice, frame)
@@ -1146,8 +1176,21 @@ class Flow:
             node = node.left
         value = self.ev(node, frame)
         for op, right in reversed(operands):
-            value = self.operate(op, value, self.ev(right, frame))
+            other = self.ev(right, frame)
+            found = self.overload(op, value, other, frame, node)
+            value = self.operate(op, value, other) if found is None else found
         return value
+
+    def overload(self, op: str, left, right, frame: Frame, node) -> Value | None:
+        """``a + b`` where one side is an object with its own ``__add__``."""
+        name = _OPERATORS.get(op)
+        for side, other, prefix in ((left, right, "__"), (right, left, "__r")):
+            if name and isinstance(side.ref, Inst):
+                hook = side.ref.cls.find(f"{prefix}{name}__")
+                if hook is not None:
+                    bound = Value(ref=Bound(hook, side))
+                    return self.call(bound, [other], {}, frame, node)
+        return None
 
     def operate(self, op: str, left: Value, right: Value) -> Value:
         self.tick()
@@ -1594,6 +1637,11 @@ class Flow:
             return self.rules.network(name, args, kwargs, frame, node)
         if is_process(name):
             return self.rules.process(name, args, kwargs, frame, node)
+        if name == "marshal.loads" and args and args[0].known:
+            # Byte code in a literal. Reading a cache file is ordinary.
+            return self.decoded(name, args, frame, node)
+        if name in _UNPICKLE and args:
+            self.rules.unpickles(self.taints(args[0]), frame, node)
         if name in DECODERS or (name.startswith("base64.") and name.endswith("decode")):
             return self.decoded(name, args, frame, node)
         if name in _HOST:
@@ -1693,6 +1741,10 @@ class Flow:
             if HOLE.search(whole) or not receiver.known:
                 return Value(sym=whole, taints=taints)
             return Value(whole, taints=taints)
+        if name == "translate" and receiver.known and args:
+            taints = {**self.all_taints(args), **receiver.taints}
+            taints["decoded"] = self.origin(frame, node)
+            return _translate(receiver.const, args[0], taints)
         if name in SPLITTERS and receiver.known and all(a.known for a in args):
             try:
                 parts = split(receiver.const, name, [a.const for a in args])
@@ -1763,6 +1815,11 @@ class Flow:
         if isinstance(glue, (str, bytes)) and all(
             i.known and type(i.const) is type(glue) for i in items
         ):
+            if not glue and len(items) >= 8 and all(len(i.const) == 1 for i in items):
+                # Nobody writes text letter by letter, except to hide it.
+                taints.setdefault("scrambled", "")
+                if "scrambled" in taints and not value.known:
+                    taints["decoded"] = taints["scrambled"]
             size = sum(len(i.const) + len(glue) for i in items)
             if size <= 1024 * 1024:
                 return Value(glue.join(i.const for i in items), taints=taints)
@@ -2460,6 +2517,39 @@ def _h_partial(flow, name, args, kwargs, frame, node):
     return Value(ref=Partial(args[0], args[1:], kwargs)) if args else Value()
 
 
+def _translate(source: object, table: Value, taints: Taints) -> Value:
+    """``str.translate``, worked out if its table is a literal."""
+    pairs = table.ref.pairs if isinstance(table.ref, Map) else {}
+    if isinstance(source, str) and pairs and all(v.known for v in pairs.values()):
+        try:
+            changed = source.translate({k: v.const for k, v in pairs.items()})
+            return Value(checked(changed), taints=taints)
+        except (TypeError, ValueError, Unfoldable):
+            pass
+    return Value(taints=taints)
+
+
+def _h_reduce(flow, name, args, kwargs, frame, node):
+    items = flow.items(args[1]) if len(args) > 1 else None
+    if items is None or len(items) > 32:
+        return None
+    items = [*args[2:3], *items]
+    value = items[0] if items else Value()
+    for item in items[1:]:
+        value = flow.call(args[0], [value, item], {}, frame, node)
+    return value
+
+
+def _h_sort_key(flow, name, args, kwargs, frame, node):
+    """Calls the key function, then goes on as usual."""
+    key = kwargs.get("key")
+    if key is not None and args:
+        flow.call(key, [flow.element(args[0])], {}, frame, node)
+    if name == "sorted":
+        return _h_list(flow, name, args, kwargs, frame, node)
+    return Value(taints=flow.all_taints(args))
+
+
 def _h_attrgetter(flow, name, args, kwargs, frame, node):
     """operator.attrgetter("system") and methodcaller("system", …), as a function."""
     names = text(args[0]).split(".") if args and args[0].known else []
@@ -2467,7 +2557,9 @@ def _h_attrgetter(flow, name, args, kwargs, frame, node):
         return Value()
     source = f"lambda o: o.{names[0]}"
     if name.endswith("methodcaller"):
-        return Value()
+        source = f"lambda *a, **k: a[-1].{names[0]}(*a[:-1], **k)"
+        caller = flow.ev(ast.parse(source, mode="eval").body, frame)
+        return Value(ref=Partial(caller, args[1:], kwargs))
     return flow.ev(ast.parse(source, mode="eval").body, frame)
 
 
@@ -2597,9 +2689,9 @@ _HANDLERS: dict[str, Callable] = {
     "dict": _h_dict,
     "collections.OrderedDict": _h_dict,
     "collections.ChainMap": _h_dict,
-    **dict.fromkeys(
-        ("list", "tuple", "set", "frozenset", "reversed", "sorted", "iter"), _h_list
-    ),
+    **dict.fromkeys(("list", "tuple", "set", "frozenset", "reversed", "iter"), _h_list),
+    **dict.fromkeys(("sorted", "min", "max"), _h_sort_key),
+    "functools.reduce": _h_reduce,
     "collections.deque": _h_list,
     "next": _h_next,
     "filter": None,
@@ -2682,6 +2774,7 @@ _HANDLERS: dict[str, Callable] = {
     "shutil.unpack_archive": _h_unpack,
     "functools.partial": _h_partial,
     "operator.attrgetter": _h_attrgetter,
+    "operator.methodcaller": _h_attrgetter,
     "functools.wraps": _h_wraps,
     **dict.fromkeys(
         (

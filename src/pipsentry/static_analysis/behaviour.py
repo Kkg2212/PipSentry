@@ -501,6 +501,17 @@ class Rules:
             return True
         return False
 
+    def unpickles(self, taints: Taints, frame: Frame, node) -> None:
+        """Loading a pickle can run any command, so its source matters."""
+        for kind, check, levels in (
+            ("downloaded", REMOTE_EXEC, (HIGH, LOW, "")),
+            ("decoded", DECODED_EXEC, (MEDIUM, LOW, "")),
+        ):
+            severity = self.level(*levels)
+            if kind in taints and severity:
+                reason = f"{kind.capitalize()} data is loaded as a pickle, which can run code"
+                self.report(check, reason, severity, frame, node)
+
     def unresolved(self, what: str, frame: Frame, node) -> None:
         self.report(
             DYNAMIC_TARGET,
