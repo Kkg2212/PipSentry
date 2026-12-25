@@ -8,7 +8,10 @@ installed is checked, like the per-platform pins of a lockfile.
 import re
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import Version
+
+from pipsentry.reqformat import normalized_marker
 
 # Keys that point Poetry somewhere other than a package index.
 LOCAL_KEYS = frozenset({"git", "path", "url", "file"})
@@ -67,8 +70,36 @@ def constraint_specifiers(text: str) -> list[str]:
     return branches
 
 
-def dependency_specifiers(value: object) -> tuple[list[str], bool]:
-    """Specifier sets for one dependency, and whether it comes from public PyPI.
+def _python_marker(text: str) -> str:
+    """``python = "^3.11 || 3.9.*"`` limits a dependency like a PEP 508 marker."""
+    branches = []
+    for specifier in constraint_specifiers(text):
+        clauses = [
+            f'python_full_version {clause.operator} "{clause.version}"'
+            for clause in sorted(SpecifierSet(specifier), key=str)
+        ]
+        if not clauses:
+            return ""
+        branches.append(" and ".join(clauses))
+    return " or ".join(f"({b})" for b in branches) if len(branches) > 1 else branches[0]
+
+
+def _marker(entry: dict) -> str:
+    parts = []
+    if entry.get("markers"):
+        parts.append(normalized_marker(entry["markers"]))
+    if "python" in entry and (python := _python_marker(entry["python"])):
+        parts.append(python)
+    if platform := entry.get("platform"):
+        if not isinstance(platform, str) or not platform.isalnum():
+            raise UnsupportedDependency
+        parts.append(f'sys_platform == "{platform}"')
+    joined = " and ".join(f"({p})" for p in parts) if len(parts) > 1 else "".join(parts)
+    return normalized_marker(joined)
+
+
+def poetry_dependencies(value: object) -> list[dict]:
+    """Target fields for one dependency, one item per version range.
 
     A dependency can be a constraint string, a table with ``version`` and
     options, or a list of tables for different Python versions or platforms.
@@ -76,17 +107,25 @@ def dependency_specifiers(value: object) -> tuple[list[str], bool]:
     entries = value if isinstance(value, list) else [value]
     if not entries:
         raise UnsupportedDependency
-    specifiers: list[str] = []
-    public = True
+    found: list[dict] = []
     for entry in entries:
-        if isinstance(entry, str):
-            specifiers += constraint_specifiers(entry)
-            continue
+        entry = {"version": entry} if isinstance(entry, str) else entry
         if not isinstance(entry, dict) or LOCAL_KEYS.intersection(entry):
             raise UnsupportedDependency
         # A named source is a repository configured for this project, except
         # Poetry's built-in name for PyPI.
         source = entry.get("source", "pypi")
-        public &= isinstance(source, str) and source.lower() == "pypi"
-        specifiers += constraint_specifiers(entry.get("version", "*"))
-    return list(dict.fromkeys(specifiers)), public
+        extras = entry.get("extras", [])
+        if not isinstance(extras, list) or not all(isinstance(e, str) for e in extras):
+            raise UnsupportedDependency
+        for specifier in constraint_specifiers(entry.get("version", "*")):
+            item = {
+                "specifier": specifier,
+                "public": isinstance(source, str) and source.lower() == "pypi",
+                "extras": frozenset(map(canonicalize_name, extras)),
+                "marker": _marker(entry),
+                "prereleases": entry.get("allow-prereleases") is True,
+            }
+            if item not in found:
+                found.append(item)
+    return found

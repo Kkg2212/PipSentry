@@ -8,13 +8,21 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from pipsentry.models import Target
+from pipsentry.reqformat import normalized_marker
 
 MAX_LOCK = 8 * 1024 * 1024
-_PUBLIC_INDEX = "https://pypi.org/simple"
+_ARCHIVES = (".whl", ".tar.gz", ".tgz", ".zip")
+PUBLIC_INDEX = "https://pypi.org/simple"
+_PUBLIC_INDEXES = {PUBLIC_INDEX, "https://pypi.python.org/simple"}
+
+
+def is_public_index(url: object) -> bool:
+    """True only for the official index. Credentials or a query make it another URL."""
+    return isinstance(url, str) and url.rstrip("/") in _PUBLIC_INDEXES
 
 
 def is_lock(path: Path) -> bool:
-    return path.name in {"poetry.lock", "uv.lock"} or bool(
+    return path.name in {"poetry.lock", "uv.lock", "pdm.lock", "Pipfile.lock"} or bool(
         re.fullmatch(r"pylock(?:\.[^/]+)?\.toml", path.name)
     )
 
@@ -25,6 +33,37 @@ def _inside_project(value: object) -> bool:
         return False
     path = PurePosixPath(value)
     return not path.is_absolute() and ".." not in path.parts
+
+
+def _group(names: object, main: str) -> str:
+    """Runtime when the main group needs it, otherwise the groups that do."""
+    if not isinstance(names, list) or not names or main in names:
+        return ""
+    if not all(isinstance(n, str) for n in names):
+        raise TypeError
+    return "group:" + ",".join(
+        sorted(re.sub(r"[^A-Za-z0-9_.-]", "?", n) for n in names)
+    )
+
+
+def _declared(entry: dict, filename: str) -> tuple[str, str]:
+    """(marker, group) recorded for a locked package."""
+    if filename == "uv.lock":
+        markers = entry.get("resolution-markers", [])
+        if not isinstance(markers, list):
+            raise TypeError
+        return " or ".join(f"({m})" for m in map(normalized_marker, markers)), ""
+    if filename == "poetry.lock":
+        marker = entry.get("markers", "")
+        if isinstance(marker, dict):  # One marker per group.
+            values = [normalized_marker(m) for m in marker.values()]
+            marker = " or ".join(f"({m})" for m in values) if all(values) else ""
+        legacy = entry.get("category")  # Poetry before 1.5.
+        names = entry.get("groups", [legacy] if isinstance(legacy, str) else [])
+        return marker, _group(names, "main")
+    if filename == "pdm.lock":
+        return entry.get("marker", ""), _group(entry.get("groups"), "default")
+    return entry.get("marker", ""), ""
 
 
 def _local_project(entry: dict, source: dict, filename: str) -> bool:
@@ -41,6 +80,9 @@ def _local_project(entry: dict, source: dict, filename: str) -> bool:
         )
     if filename == "poetry.lock":
         return source.get("type") == "directory" and _inside_project(source.get("url"))
+    if filename == "pdm.lock":
+        path = entry.get("path")
+        return _inside_project(path) and not path.lower().endswith(_ARCHIVES)
     folder = entry.get("directory")
     return (
         isinstance(folder, dict)
@@ -49,8 +91,8 @@ def _local_project(entry: dict, source: dict, filename: str) -> bool:
     )
 
 
-def _artifacts(entry: dict, poetry: bool) -> list:
-    if poetry:
+def _artifacts(entry: dict, listed: bool) -> list:
+    if listed:
         return entry.get("files", [])
     wheels = entry.get("wheels", [])
     if not isinstance(wheels, list):
@@ -67,22 +109,25 @@ def locked_target(entry: dict, filename: str) -> Target | None:
         raise TypeError
     if _local_project(entry, source, filename):
         return None
-    if any(key in entry for key in ("directory", "archive", "vcs")):
+    other = ["directory", "archive", "vcs"]
+    if filename == "pdm.lock":
+        other += ["path", "url", "git", "hg", "svn", "bzr"]
+    if any(key in entry for key in other):
         raise ValueError
     if filename == "uv.lock":
         index = source.get("registry")
     elif filename == "poetry.lock":
-        index = source.get("url") if source else _PUBLIC_INDEX
+        index = source.get("url") if source else PUBLIC_INDEX
     else:
-        index = entry.get("index", _PUBLIC_INDEX)
-    if not isinstance(index, str) or index.rstrip("/") != _PUBLIC_INDEX:
+        index = entry.get("index", PUBLIC_INDEX)
+    if not is_public_index(index):
         raise ValueError
     name, version = entry.get("name"), entry.get("version")
     if not isinstance(name, str) or not isinstance(version, str):
         raise TypeError
     canonicalize_name(name, validate=True)
     pin = str(Version(version))
-    files = _artifacts(entry, filename == "poetry.lock")
+    files = _artifacts(entry, filename in ("poetry.lock", "pdm.lock"))
     if not isinstance(files, list):
         raise TypeError
     hashes = set()
@@ -109,4 +154,13 @@ def locked_target(entry: dict, filename: str) -> Target | None:
         if not isinstance(sha, str) or not re.fullmatch("[a-fA-F0-9]{64}", sha):
             raise ValueError
         hashes.add(sha.lower())
-    return Target(name, "==" + pin, frozenset(hashes))
+    extras = entry.get("extras", []) if filename == "pdm.lock" else []
+    marker, group = _declared(entry, filename)
+    return Target(
+        name,
+        "==" + pin,
+        frozenset(hashes),
+        extras=frozenset(canonicalize_name(e) for e in extras),
+        marker=normalized_marker(marker),
+        group=group,
+    )

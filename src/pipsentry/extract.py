@@ -11,7 +11,6 @@ import stat
 import sys
 import tomllib
 import warnings
-from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import cache
 from importlib.resources import files
@@ -21,11 +20,25 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import InvalidName, canonicalize_name
 from packaging.version import Version
 
-from pipsentry.locks import MAX_LOCK, is_lock, locked_target
-from pipsentry.models import Target
-from pipsentry.poetry import dependency_specifiers
+from pipsentry.locks import (
+    MAX_LOCK,
+    PUBLIC_INDEX,
+    is_lock,
+    is_public_index,
+    locked_target,
+)
+from pipsentry.models import Constraint, Target
+from pipsentry.poetry import poetry_dependencies
+from pipsentry.reqformat import (
+    OptionError,
+    decode,
+    logical_lines,
+    normalized_marker,
+    split_line,
+)
 
 MAX_FILE = 2 * 1024 * 1024
+MAX_SOURCES = 16  # Declaring lines remembered per target.
 SKIPPED_DIRECTORIES = {
     ".venv",
     "venv",
@@ -47,6 +60,9 @@ class ExtractionResult:
     # name -> (file, line) of the first declaration, used for SARIF locations.
     origins: dict[str, tuple[str, int]] = field(default_factory=dict)
     declarations: dict[Target, tuple[str, int]] = field(default_factory=dict)
+    # Limits from -c files, including those for packages nothing here requires.
+    constraints: list[Constraint] = field(default_factory=list)
+    _stored: dict[Target, Target] = field(default_factory=dict, repr=False)
     # canonical name -> spelling first seen, so Django and django count once.
     _spellings: dict[str, str] = field(default_factory=dict, repr=False)
     # The PR check compares hidden values in memory. Never include these in reports.
@@ -61,31 +77,44 @@ class ExtractionResult:
             self.warning_digests[len(self.warnings)] = hashlib.sha256(data).digest()
         self.warnings.append(message)
 
-    def add(
-        self,
-        name: str,
-        path: str,
-        line: int,
-        specifier: str = "",
-        hashes: frozenset[str] = frozenset(),
-        public: bool = True,
-    ) -> None:
-        """Record a name and where it was first declared.
+    def add(self, name: str, path: str, line: int, *args, **fields) -> None:
+        """Record a name and where it was declared. Further arguments are Target fields.
 
         ``Django`` and ``django`` are the same project on PyPI, so the second
         spelling is ignored instead of being scanned twice.
         """
-        name = self._spellings.setdefault(canonicalize_name(name), name)
+        self.add_target(Target(name, *args, **fields), (path, line))
+
+    def add_target(self, target: Target, where: tuple[str, int]) -> None:
+        name = self._spellings.setdefault(canonicalize_name(target.name), target.name)
         self.packages.add(name)
-        self.origins.setdefault(name, (path, line))
-        self.declarations.setdefault(
-            Target(name, specifier, hashes, public), (path, line)
-        )
+        self.origins.setdefault(name, where)
+        sources = target.sources or (where,)
+        target = replace(target, name=name, sources=sources[:MAX_SOURCES])
+        # Equality ignores sources, so look up the stored key to extend its list.
+        if known := self._stored.get(target):
+            if len(known.sources) >= MAX_SOURCES:
+                return
+            where = self.declarations.pop(known)
+            merged = tuple(dict.fromkeys((*known.sources, *sources)))
+            target = replace(target, sources=merged[:MAX_SOURCES])
+        self._stored[target] = target
+        self.declarations[target] = where
+
+    def transform(self, change) -> None:
+        """Replace every target with ``change(target)``. None removes it."""
+        previous, self.declarations, self._stored = self.declarations, {}, {}
+        for target, where in previous.items():
+            if (updated := change(target)) is not None:
+                self.add_target(updated, where)
+
+
+MANIFEST_NAMES = ("pyproject.toml", "setup.cfg")
 
 
 def is_manifest(path: Path) -> bool:
-    """Requirements files and pyproject.toml. Keep in sync with .pre-commit-hooks.yaml."""
-    if path.name == "pyproject.toml" or is_lock(path):
+    """Files that declare dependencies. Keep in sync with .pre-commit-hooks.yaml."""
+    if path.name in MANIFEST_NAMES or is_lock(path):
         return True
     return path.suffix in (".txt", ".in") and (
         path.name.startswith("requirements") or path.parent.name == "requirements"
@@ -110,23 +139,38 @@ def _read_bounded(path: Path, limit: int = MAX_FILE) -> bytes:
     return content
 
 
+def _parse_requirement(text: str) -> Requirement:
+    if len(text) > 16384:
+        raise InvalidRequirement("Requirement too long")
+    requirement = Requirement(text)
+    for clause in requirement.specifier:
+        if clause.operator == "===":
+            Version(clause.version)
+    return requirement
+
+
 def _add_requirement(
     text: str,
     result: ExtractionResult,
     path: str,
     line: int,
     hashes: frozenset[str] = frozenset(),
+    *,
+    group: str = "",
+    own_name: str | None = None,
 ) -> None:
-    """Parse one PEP 508 requirement and record its name."""
+    """Parse one PEP 508 requirement and record it.
+
+    ``own_name`` is the project being read. ``demo[test]`` inside demo's own extras
+    refers to dependencies that are already listed, not to a package on PyPI.
+    """
     try:
-        if len(text) > 16384:
-            raise InvalidRequirement("Requirement too long")
-        requirement = Requirement(text)
-        for clause in requirement.specifier:
-            if clause.operator == "===":
-                Version(clause.version)
+        requirement = _parse_requirement(text)
+        marker = normalized_marker(str(requirement.marker or ""))
     except (ValueError, RecursionError):
         result.warn_private(f"{path}:{line}: could not parse requirement", text)
+        return
+    if own_name and canonicalize_name(requirement.name) == own_name:
         return
     result.add(
         requirement.name,
@@ -135,6 +179,9 @@ def _add_requirement(
         str(requirement.specifier),
         hashes,
         public=not requirement.url,
+        extras=frozenset(map(canonicalize_name, requirement.extras)),
+        marker=marker,
+        group=group,
     )
     if requirement.url:
         result.warn_private(
@@ -143,35 +190,24 @@ def _add_requirement(
         )
 
 
-def _logical_lines(text: str) -> Iterator[tuple[int, str]]:
-    """Join lines that end in a backslash, like pip does, keeping line numbers.
-
-    Joining first and numbering afterwards shifts every later line, and then
-    SARIF results point at the wrong place.
-    """
-    pending: str | None = None  # text of a line still being continued
-    start = 1
-    for number, raw in enumerate(text.splitlines(), 1):
-        if pending is None:
-            pending, start = "", number
-        if raw.endswith("\\"):
-            pending += raw[:-1]
-            continue
-        yield start, pending + raw
-        pending = None
-    if pending is not None:
-        yield start, pending
-
-
+# Compiled modules and stubs that a project builds or ships itself.
+LOCAL_SUFFIXES = (".py", ".pyi", ".pyx", ".pxd", ".so", ".pyd")
 # Options that change how pip installs, but not which projects or versions.
-HARMLESS_OPTIONS = {
+_NEUTRAL_OPTIONS = {
     "--require-hashes",
+    "--no-require-hashes",
     "--prefer-binary",
     "--only-binary",
     "--no-binary",
+    "--only-final",
 }
-# Compiled modules and stubs that a project builds or ships itself.
-LOCAL_SUFFIXES = (".py", ".pyi", ".pyx", ".pxd", ".so", ".pyd")
+_INDEX_OPTIONS = {
+    "--index-url",
+    "--pypi-url",
+    "--extra-index-url",
+    "--no-index",
+    "--find-links",
+}
 
 
 def _safe_option_name(line: str) -> str:
@@ -194,17 +230,43 @@ def _safe_option_name(line: str) -> str:
     )
 
 
-def extract_requirements(
-    path: Path, boundary: Path | None = None, *, compare_warnings: bool = False
-) -> ExtractionResult:
-    """Read a requirements file plus anything it pulls in with -r or -c.
+_LOCAL_PATH = re.compile(r"(?P<path>[^\[\]]+?)(?:\[(?P<extras>[^\[\]]*)\])?")
 
-    Includes must stay inside ``boundary`` (by default the file's folder).
-    Report a bad include at the referring line so its value stays private.
+
+def _is_path(argument: str) -> bool:
+    """pip treats an argument with a separator or a leading dot as a local path."""
+    return argument.startswith((".", "/", "~", "\\")) or (
+        "/" in argument.split("@")[0].split(";")[0]
+    )
+
+
+def _file_hashes(values: list[str]) -> frozenset[str]:
+    hashes = set()
+    for value in values:
+        if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", value):
+            raise ValueError
+        hashes.add(value[7:].lower())
+    return frozenset(hashes)
+
+
+def extract_requirements(
+    path: Path,
+    boundary: Path | None = None,
+    *,
+    compare_warnings: bool = False,
+    group: str = "",
+) -> ExtractionResult:
+    """Read a requirements file plus anything it pulls in with -r, -c or -e.
+
+    Includes and local projects must stay inside ``boundary`` (by default the
+    file's folder). Report a bad include at the referring line so its value stays
+    private. Files read through -c only limit versions, as in pip.
     """
     result = ExtractionResult(warning_digests={} if compare_warnings else None)
-    visited: set[Path] = set()
+    visited: set[tuple[Path, bool]] = set()
+    projects: set[tuple[Path, str]] = set()
     restricted = False
+    prereleases: set[str] = set()
     try:
         base = Path(os.path.abspath(boundary or path.parent))
         allowed = base.resolve()
@@ -212,8 +274,8 @@ def extract_requirements(
         result.warnings.append(f"{path}: {exc}")
         return result
 
-    def read_file(parent: Path, target: str, location: str, depth: int = 0) -> None:
-        nonlocal restricted
+    def locate(parent: Path, target: str, location: str) -> Path | None:
+        """A path inside the project that is reached without following links."""
         try:
             # Never resolve a UNC share or walk through an untrusted link.
             if target.replace("\\", "/").startswith("//"):
@@ -223,32 +285,96 @@ def extract_requirements(
                 current = allowed / current.relative_to(base)
         except (OSError, RuntimeError, ValueError):
             result.warn_private(f"{location}: invalid requirements path", target)
-            return
+            return None
         if not current.is_relative_to(allowed):
             result.warn_private(
                 f"{location}: include escapes project directory", target
             )
+            return None
+        component = allowed
+        for part in current.relative_to(allowed).parts:
+            component /= part
+            try:
+                info = component.lstat()
+            except FileNotFoundError:
+                result.warn_private(f"{location}: not a regular file", target)
+                return None
+            except (OSError, ValueError) as exc:
+                result.warn_private(
+                    f"{location}: could not read file ({type(exc).__name__})", target
+                )
+                return None
+            if is_link(info):
+                result.warn_private(
+                    f"{location}: linked requirements file is not inspected", target
+                )
+                return None
+        return current
+
+    def local_project(parent: Path, argument: str, location: str) -> None:
+        """``-e .`` installs a folder under review together with its dependencies."""
+        match = _LOCAL_PATH.fullmatch(argument.split(";")[0].strip())
+        if not match or "://" in argument or re.match(r"(git|hg|svn|bzr)\+", argument):
+            result.warn_private(
+                f"{location}: editable or local source is not inspected", argument
+            )
+            return
+        folder = locate(parent, match["path"], location)
+        if folder is None:
+            return
+        if not folder.is_dir():
+            result.warn_private(
+                f"{location}: local archive is not inspected here; scan it directly",
+                argument,
+            )
+            return
+        extras = match["extras"] or ""
+        if (folder, extras) in projects:
+            return
+        projects.add((folder, extras))
+        from pipsentry.manifests import extract_project_metadata
+
+        wanted = {canonicalize_name(e) for e in extras.split(",") if e.strip()}
+        _merge(
+            result,
+            extract_project_metadata(
+                folder, wanted, location, compare_warnings=compare_warnings
+            ),
+            group,
+        )
+
+    def constrain(line: str, hashes: frozenset[str], source: str) -> None:
+        try:
+            requirement = _parse_requirement(line)
+            if requirement.url or requirement.extras:
+                raise ValueError
+            marker = normalized_marker(str(requirement.marker or ""))
+        except (ValueError, RecursionError):
+            result.warn_private(f"{source}: could not parse constraint", line)
+            return
+        result.constraints.append(
+            Constraint(
+                canonicalize_name(requirement.name),
+                str(requirement.specifier),
+                marker,
+                hashes,
+            )
+        )
+
+    def read_file(
+        parent: Path, target: str, location: str, depth: int, constraint: bool
+    ) -> None:
+        current = locate(parent, target, location)
+        if current is None:
             return
         if depth > 64 or len(visited) >= 1000:
             result.warnings.append(f"{location}: requirements include limit exceeded")
             return
-        if current in visited:
+        if (current, constraint) in visited:
             return
-        visited.add(current)
+        visited.add((current, constraint))
         try:
-            component = allowed
-            for part in current.relative_to(allowed).parts:
-                component /= part
-                try:
-                    info = component.lstat()
-                except FileNotFoundError:
-                    raise ValueError("not a regular file") from None
-                if is_link(info):
-                    result.warn_private(
-                        f"{location}: linked requirements file is not inspected", target
-                    )
-                    return
-            text = _read_bounded(current).decode("utf-8-sig")
+            text = decode(_read_bounded(current))
         except OSError as exc:
             result.warn_private(
                 f"{location}: could not read file ({type(exc).__name__})", target
@@ -257,67 +383,105 @@ def extract_requirements(
         except ValueError as exc:
             result.warn_private(f"{location}: {exc}", target)
             return
-        for number, raw in _logical_lines(text):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "#" in line:
-                line = re.split(r"\s+#", line, maxsplit=1)[0].rstrip()
-            source = f"{current}:{number}"
-            parts = line.split(maxsplit=1)
-            if parts[0] in ("-r", "--requirement", "-c", "--constraint"):
-                target = parts[1] if len(parts) == 2 else ""
-            elif line.startswith(("-r", "-c")):
-                target = line[2:].strip()
-            elif line.startswith(("--requirement=", "--constraint=")):
-                target = line.split("=", 1)[1].strip()
-            elif line.split(maxsplit=1)[0].partition("=")[0] in HARMLESS_OPTIONS:
-                continue
-            elif line.startswith("-"):
-                option = _safe_option_name(line)
-                if option in {
-                    "--index-url",
-                    "-i",
-                    "--extra-index-url",
-                    "--no-index",
-                    "--find-links",
-                    "-f",
-                }:
-                    restricted = True
-                message = f"{source}: unsupported pip option"
-                result.warn_private(f"{message}: {option}" if option else message, line)
+        for number, line in logical_lines(text):
+            read_line(current, number, line, depth, constraint)
+
+    def read_line(
+        current: Path, number: int, line: str, depth: int, constraint: bool
+    ) -> None:
+        nonlocal restricted
+        source = f"{current}:{number}"
+        try:
+            argument, options = split_line(line)
+        except OptionError:
+            result.warn_private(f"{source}: unsupported pip option", line)
+            return
+        hashes: list[str] = []
+        for option, value in options:
+            if option == "--hash":
+                hashes.append(value)
+            elif option in ("--requirement", "--constraint"):
+                if not value:
+                    result.warnings.append(f"{source}: missing included file")
+                elif "://" in value or value.startswith("//"):
+                    # A URL turned into a Path would appear in filesystem errors.
+                    result.warn_private(
+                        f"{source}: remote include is not inspected", line
+                    )
+                else:
+                    nested = constraint or option == "--constraint"
+                    read_file(current.parent, value, source, depth + 1, nested)
+            elif option == "--editable" and not constraint:
+                local_project(current.parent, value, source)
+            elif option == "--pre":
+                prereleases.add(":all:")
+            elif option == "--all-releases":
+                prereleases.update(v.strip() for v in value.split(","))
+            elif (
+                option in _NEUTRAL_OPTIONS
+                or option in _INDEX_OPTIONS
+                and is_public_index(value)
+            ):
                 continue
             else:
-                # Hashes are pip options, not part of PEP 508 requirement syntax.
-                hashes = set()
-                if "--hash" in line:
-                    line, *values = re.split(r"\s+--hash(?:=|\s+)", line)
-                    for value in values:
-                        if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", value.strip()):
-                            result.warn_private(
-                                f"{source}: invalid or unsupported hash (expected SHA-256)",
-                                raw,
-                            )
-                            break
-                        hashes.add(value.strip()[7:].lower())
-                _add_requirement(line, result, str(current), number, frozenset(hashes))
-                continue
+                restricted |= option in _INDEX_OPTIONS
+                result.warn_private(f"{source}: unsupported pip option: {option}", line)
+        if not argument:
+            return
+        try:
+            digests = _file_hashes(hashes)
+        except ValueError:
+            result.warn_private(
+                f"{source}: invalid or unsupported hash (expected SHA-256)", line
+            )
+            digests = frozenset()
+        if constraint:
+            constrain(argument, digests, source)
+        elif _is_path(argument) and "://" not in argument:
+            local_project(current.parent, argument, source)
+        else:
+            _add_requirement(
+                argument, result, str(current), number, digests, group=group
+            )
 
-            if not target:
-                result.warnings.append(f"{source}: missing included file")
-            elif "://" in target or target.startswith("//"):
-                # A URL turned into a Path would appear in filesystem errors.
-                result.warn_private(f"{source}: remote include is not inspected", line)
-            else:
-                read_file(current.parent, target, source, depth + 1)
+    read_file(path.parent, path.name, str(path), 0, False)
+    if ":none:" in prereleases:
+        prereleases.clear()
+    allowed_names = {canonicalize_name(name) for name in prereleases - {":all:"}}
 
-    read_file(path.parent, path.name, str(path))
-    if restricted:
+    def finish(target: Target) -> Target:
+        name = canonicalize_name(target.name)
         # Options apply across includes, even when declared after the packages.
-        result.declarations = {
-            replace(t, public=False): loc for t, loc in result.declarations.items()
-        }
+        return replace(
+            _constrained(target, result),
+            public=target.public and not restricted,
+            prereleases=target.prereleases
+            or ":all:" in prereleases
+            or name in allowed_names,
+        )
+
+    result.transform(finish)
     return result
+
+
+def _constrained(target: Target, result: ExtractionResult) -> Target:
+    """Attach matching constraints. pip intersects hashes from both places."""
+    name = canonicalize_name(target.name)
+    texts, hashes = set(target.constraints), target.hashes
+    for limit in result.constraints:
+        if limit.name != name:
+            continue
+        if limit.specifier:
+            texts.add(str(limit))
+        if limit.hashes and not limit.marker:
+            both = hashes & limit.hashes if hashes else limit.hashes
+            if not both:
+                result.warnings.append(
+                    f"{target.sources[0][0]}:{target.sources[0][1]}: "
+                    "requirement and constraint hashes do not overlap"
+                )
+            hashes = both or hashes
+    return replace(target, constraints=tuple(sorted(texts)), hashes=hashes)
 
 
 def _toml(path: Path, result: ExtractionResult, limit: int) -> tuple[str, dict] | None:
@@ -337,6 +501,10 @@ def _toml(path: Path, result: ExtractionResult, limit: int) -> tuple[str, dict] 
 
 
 def extract_lock(path: Path, *, compare_warnings: bool = False) -> ExtractionResult:
+    if path.name == "Pipfile.lock":
+        from pipsentry.manifests import extract_pipfile_lock
+
+        return extract_pipfile_lock(path, compare_warnings=compare_warnings)
     result = ExtractionResult(warning_digests={} if compare_warnings else None)
     loaded = _toml(path, result, MAX_LOCK)
     if loaded is None:
@@ -360,7 +528,7 @@ def extract_lock(path: Path, *, compare_warnings: bool = False) -> ExtractionRes
             )
             continue
         if target:
-            result.add(target.name, str(path), number, target.specifier, target.hashes)
+            result.add_target(target, (str(path), number))
     return result
 
 
@@ -371,6 +539,10 @@ def extract_manifest(
         return extract_pyproject(path, compare_warnings=compare_warnings)
     if is_lock(path):
         return extract_lock(path, compare_warnings=compare_warnings)
+    if path.name == "setup.cfg":
+        from pipsentry.manifests import extract_setup_cfg
+
+        return extract_setup_cfg(path, compare_warnings=compare_warnings)
     return extract_requirements(path, boundary, compare_warnings=compare_warnings)
 
 
@@ -415,12 +587,11 @@ def _table(value: object, *keys: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _merge(result: ExtractionResult, other: ExtractionResult) -> None:
+def _merge(result: ExtractionResult, other: ExtractionResult, group: str = "") -> None:
     """Add another file's declarations and warnings, keeping private digests."""
-    for target, (where, line) in other.declarations.items():
-        result.add(
-            target.name, where, line, target.specifier, target.hashes, target.public
-        )
+    for target, where in other.declarations.items():
+        result.add_target(replace(target, group=target.group or group), where)
+    result.constraints += other.constraints
     for index, warning in enumerate(other.warnings):
         digest = (other.warning_digests or {}).get(index)
         if result.warning_digests is not None and digest is not None:
@@ -428,16 +599,17 @@ def _merge(result: ExtractionResult, other: ExtractionResult) -> None:
         result.warnings.append(warning)
 
 
+def _label(name: str) -> str:
+    """An arbitrary TOML key could itself be a URL or a pasted assignment."""
+    return name if re.fullmatch(r"[A-Za-z0-9_.-]+", name) else "unnamed"
+
+
 def _tool_groups(tools: dict) -> list[tuple[str, object]]:
     """PEP 508 lists that uv, PDM and Flit keep outside the [project] table."""
     uv = _table(tools, "uv")
     groups = [
         (f"tool.uv.{key}", uv[key])
-        for key in (
-            "dev-dependencies",
-            "constraint-dependencies",
-            "override-dependencies",
-        )
+        for key in ("dev-dependencies", "override-dependencies")
         if key in uv
     ]
     pdm = _table(tools, "pdm")
@@ -465,18 +637,19 @@ def _add_poetry(tools: dict, result: ExtractionResult, path: Path, text: str) ->
     """Translate [tool.poetry] dependency tables, including groups."""
     poetry = _table(tools, "poetry")
     tables = [
-        ("tool.poetry.dependencies", poetry.get("dependencies")),
-        ("tool.poetry.dev-dependencies", poetry.get("dev-dependencies")),
+        ("tool.poetry.dependencies", "", poetry.get("dependencies")),
+        ("tool.poetry.dev-dependencies", "group:dev", poetry.get("dev-dependencies")),
     ]
-    for name, group in _table(poetry, "group").items():
+    for name, content in _table(poetry, "group").items():
         tables.append(
             (
                 f"tool.poetry.group.{name}.dependencies",
-                _table(group).get("dependencies"),
+                f"group:{_label(name)}",
+                _table(content).get("dependencies"),
             )
         )
     lines = None
-    for label, table in tables:
+    for label, group, table in tables:
         if table is None:
             continue
         label = label if re.fullmatch(r"[A-Za-z0-9_.-]+", label) else "Poetry group"
@@ -489,16 +662,8 @@ def _add_poetry(tools: dict, result: ExtractionResult, path: Path, text: str) ->
                 continue
             try:
                 line = lines.get(canonicalize_name(name, validate=True), 1)
-                specifiers, public = dependency_specifiers(value)
-                for specifier in specifiers:
-                    requirement = Requirement(name + specifier)
-                    result.add(
-                        requirement.name,
-                        str(path),
-                        line,
-                        str(requirement.specifier),
-                        public=public,
-                    )
+                for item in poetry_dependencies(value):
+                    result.add(name, str(path), line, group=group, **item)
             except (ValueError, RecursionError):
                 result.warn_private(
                     f"{path}: {label} has a git, path, URL or unsupported "
@@ -507,21 +672,29 @@ def _add_poetry(tools: dict, result: ExtractionResult, path: Path, text: str) ->
                 )
 
 
-def _requirement_files(tools: dict, field: str) -> list[str] | None:
-    """Files named for dynamic dependencies (setuptools or hatch-requirements-txt)."""
+def _requirement_files(tools: dict, field: str) -> list[tuple[str, str]] | None:
+    """(group, file) for dynamic dependencies (setuptools or hatch-requirements-txt)."""
     setuptools = _table(tools, "setuptools", "dynamic").get(field)
     hatch = _table(tools, "hatch", "metadata", "hooks", "requirements_txt")
     if field == "dependencies":
-        candidates = [_table(setuptools).get("file"), hatch.get("files")]
+        candidates = [("", _table(setuptools).get("file")), ("", hatch.get("files"))]
     else:
-        candidates = [_table(v).get("file") for v in _table(setuptools).values()]
-        candidates += list(_table(hatch, "optional-dependencies").values())
+        candidates = [
+            (f"extra:{_label(k)}", _table(v).get("file"))
+            for k, v in _table(setuptools).items()
+        ]
+        candidates += [
+            (f"extra:{_label(k)}", v)
+            for k, v in _table(hatch, "optional-dependencies").items()
+        ]
     files = []
-    for value in filter(None, candidates):
+    for group, value in candidates:
+        if not value:
+            continue
         values = [value] if isinstance(value, str) else value
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             return None
-        files += values
+        files += [(group, v) for v in values]
     return files or None
 
 
@@ -561,12 +734,18 @@ def _restrict_sources(tools: dict, result: ExtractionResult, path: Path) -> None
     ]
     pip = _table(uv, "pip")
     indexes = uv.get("index", [])
+    settings = {**uv, **pip}
+    extra = settings.get("extra-index-url", [])
     if (
-        {"index-url", "extra-index-url", "find-links", "no-index"}.intersection(
-            {*uv, *pip}
-        )
+        settings.get("find-links")
+        or settings.get("no-index")
+        or not is_public_index(settings.get("index-url", PUBLIC_INDEX))
+        or not all(map(is_public_index, extra if isinstance(extra, list) else [None]))
         or not isinstance(indexes, list)
-        or not all(_table(i).get("explicit") is True for i in indexes)
+        or not all(
+            _table(i).get("explicit") is True or is_public_index(_table(i).get("url"))
+            for i in indexes
+        )
     ):
         restricted.append("uv")
     local, private = set(), set()
@@ -579,11 +758,7 @@ def _restrict_sources(tools: dict, result: ExtractionResult, path: Path) -> None
         key = canonicalize_name(name)
         (local if entries and all(map(_uv_local, entries)) else private).add(key)
     if local:
-        result.declarations = {
-            t: loc
-            for t, loc in result.declarations.items()
-            if canonicalize_name(t.name) not in local
-        }
+        result.transform(lambda t: None if canonicalize_name(t.name) in local else t)
     if restricted:
         tool = restricted[0]
         result.warn_private(
@@ -598,12 +773,13 @@ def _restrict_sources(tools: dict, result: ExtractionResult, path: Path) -> None
             repr(sources),
         )
     if restricted or private:
-        result.declarations = {
-            replace(t, public=False)
-            if restricted or canonicalize_name(t.name) in private
-            else t: loc
-            for t, loc in result.declarations.items()
-        }
+        result.transform(
+            lambda t: (
+                replace(t, public=False)
+                if restricted or canonicalize_name(t.name) in private
+                else t
+            )
+        )
 
 
 def extract_pyproject(
@@ -617,6 +793,25 @@ def extract_pyproject(
     if loaded is None:
         return result
     text, document = loaded
+    return read_pyproject(document, text, path, result)
+
+
+def _own_name(project: dict, tools: dict) -> str | None:
+    for name in (project.get("name"), _table(tools, "poetry").get("name")):
+        if isinstance(name, str):
+            return canonicalize_name(name)
+    return None
+
+
+def read_pyproject(
+    document: dict,
+    text: str,
+    path: Path,
+    result: ExtractionResult,
+    first_line: int = 1,
+) -> ExtractionResult:
+    """Read a parsed pyproject.toml. ``first_line`` is where ``text`` starts in ``path``."""
+    compare_warnings = result.warning_digests is not None
     locations = _string_lines(text)
     project = document.get("project", {})
     if not isinstance(project, dict):
@@ -626,16 +821,19 @@ def extract_pyproject(
     if not isinstance(tools, dict):
         result.warnings.append(f"{path}: tool must be a table")
         tools = {}
-    groups = [("dependencies", project.get("dependencies", []))]
+    own_name = _own_name(project, tools)
+    # (label for messages, Target.group, requirement list)
+    groups = [("dependencies", "", project.get("dependencies", []))]
     optional = project.get("optional-dependencies", {})
     if isinstance(optional, dict):
-        groups.extend(optional.items())
+        groups += [(k, f"extra:{_label(k)}", v) for k, v in optional.items()]
     else:
         result.warnings.append(f"{path}: optional-dependencies must be a table")
     # Build requirements are downloaded and run by pip when building the project.
     build = document.get("build-system", {})
     if isinstance(build, dict):
-        groups.append(("build-system.requires", build.get("requires", [])))
+        requires = build.get("requires", [])
+        groups.append(("build-system.requires", "build-system", requires))
     else:
         result.warnings.append(f"{path}: build-system must be a table")
     # PEP 735 groups may include other groups with {include-group = "name"}.
@@ -655,23 +853,28 @@ def extract_pyproject(
                                 repr(item),
                             )
                 group = [item for item in group if not isinstance(item, dict)]
-            groups.append((name, group))
+            groups.append((name, f"group:{_label(name)}", group))
     else:
         result.warnings.append(f"{path}: dependency-groups must be a table")
-    groups += _tool_groups(tools)
-    for name, group in groups:
-        # An arbitrary TOML key could itself be a URL or a pasted assignment.
-        label = name if re.fullmatch(r"[A-Za-z0-9_.-]+", name) else "dependency group"
-        if not isinstance(group, list):
+    groups += [(k, f"group:{_label(k)}", v) for k, v in _tool_groups(tools)]
+    for name, group, requirements in groups:
+        label = name if _label(name) == name else "dependency group"
+        if not isinstance(requirements, list):
             result.warn_private(f"{path}: {label} must be an array", name)
             continue
-        for requirement in group:
+        for requirement in requirements:
             if isinstance(requirement, str):
                 _add_requirement(
-                    requirement, result, str(path), locations.get(requirement, 1)
+                    requirement,
+                    result,
+                    str(path),
+                    locations.get(requirement, 1) + first_line - 1,
+                    group=group,
+                    own_name=own_name,
                 )
             else:
                 result.warn_private(f"{path}: {label} entries must be strings", name)
+    _uv_constraints(tools, result, path)
     _add_poetry(tools, result, path, text)
     dynamic = project.get("dynamic", [])
     if not isinstance(dynamic, list) or not all(
@@ -688,7 +891,7 @@ def extract_pyproject(
                     f"{path}: dynamic dependencies cannot be determined statically ({kind})"
                 )
                 continue
-            for name in files:
+            for group, name in files:
                 if not re.fullmatch(r"[A-Za-z0-9_.\-/]+", name) or name.startswith("/"):
                     result.warn_private(
                         f"{path}: invalid dynamic requirements file", name
@@ -701,10 +904,31 @@ def extract_pyproject(
                         path.parent / name,
                         path.parent,
                         compare_warnings=compare_warnings,
+                        group=group,
                     ),
                 )
     _restrict_sources(tools, result, path)
+    if (
+        _table(tools, "uv").get("prerelease") == "allow"
+        or _table(tools, "pdm", "resolution").get("allow-prereleases") is True
+    ):
+        result.transform(lambda t: replace(t, prereleases=True))
     return result
+
+
+def _uv_constraints(tools: dict, result: ExtractionResult, path: Path) -> None:
+    """uv's constraint-dependencies limit versions without installing anything."""
+    entries = _table(tools, "uv").get("constraint-dependencies", [])
+    for entry in entries if isinstance(entries, list) else [None]:
+        try:
+            requirement = _parse_requirement(entry)
+            marker = normalized_marker(str(requirement.marker or ""))
+        except (TypeError, ValueError, RecursionError):
+            result.warn_private(f"{path}: invalid uv constraint", repr(entry))
+            continue
+        name = canonicalize_name(requirement.name)
+        result.constraints.append(Constraint(name, str(requirement.specifier), marker))
+    result.transform(lambda t: _constrained(t, result))
 
 
 def _python_files(path: Path, result: ExtractionResult) -> list[Path]:
@@ -886,3 +1110,30 @@ def _project_name(name: str) -> bool:
     except InvalidName:
         return False
     return True
+
+
+def extract_project(path: Path) -> ExtractionResult:
+    """What a folder declares, then imports that nothing declares as weak guesses."""
+    from pipsentry.manifests import extract_script, read_manifests
+
+    if path.is_dir():
+        result = read_manifests(path)
+    else:
+        result = extract_script(path)
+    declared = {canonicalize_name(t.name) for t in result.declarations}
+    imports = extract_source(path)
+    for target, where in imports.declarations.items():
+        if canonicalize_name(target.name) not in declared:
+            result.add_target(replace(target, guessed=True), where)
+    for warning in imports.warnings:
+        # A shared namespace such as google is explained by a declared google-* project.
+        match = _AMBIGUOUS.search(warning)
+        if match and any(name.startswith(match[1] + "-") for name in declared):
+            continue
+        result.warnings.append(warning)
+    return result
+
+
+_AMBIGUOUS = re.compile(
+    r"cannot tell which PyPI project provides '([^'.]+)[^']*' imports"
+)

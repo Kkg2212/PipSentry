@@ -145,7 +145,9 @@ def test_requirements_include_constraints_and_invalid_lines(tmp_path):
     )
     (tmp_path / "constraints.txt").write_text("urllib3<3\n")
     result = extract_requirements(requirements)
-    assert result.packages == {"requests", "PyYAML", "urllib3"}
+    # urllib3 is only limited by the constraints file. Nothing here requires it.
+    assert result.packages == {"requests", "PyYAML"}
+    assert [(c.name, c.specifier) for c in result.constraints] == [("urllib3", "<3")]
     assert len(result.warnings) == 2
 
 
@@ -322,6 +324,10 @@ def test_source_scan_maps_names_and_ignores_nested_local_modules(tmp_path):
         ("pylock.dev.toml", True),
         ("uv.lock", True),
         ("poetry.lock", True),
+        ("pdm.lock", True),
+        ("Pipfile.lock", True),
+        ("sub/setup.cfg", True),
+        ("setup.cfg.txt", False),
         ("example.lock", False),
         ("pylockx.toml", False),
         ("docs/notes.txt", False),
@@ -555,10 +561,10 @@ def test_harmless_pip_options_are_accepted(tmp_path):
         "--pre\n"
     )
     result = extract_requirements(path)
-    assert {t.name for t in result.declarations} == {"six"}
-    # --pre changes which release pip picks, so it still needs a warning.
-    [warning] = result.warnings
-    assert "unsupported pip option" in warning
+    [target] = result.declarations
+    # --pre changes which release pip picks, so it is carried to selection.
+    assert target.name == "six" and target.prereleases
+    assert not result.warnings
 
 
 def test_private_and_compiled_imports_are_not_project_names(tmp_path):

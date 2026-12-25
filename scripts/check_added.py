@@ -77,8 +77,11 @@ def inventory(ref: str) -> tuple[set[Target], list[tuple[str, bytes]]]:
             name = raw_path.decode("utf-8", errors="surrogateescape")
             path = root / name
             manifest = is_manifest(path)
-            # Requirements and dynamic dependency files may name other .txt or .in files.
-            if not manifest and path.suffix not in (".txt", ".in"):
+            # Requirements and dynamic dependency files may name other .txt or .in
+            # files, and "-e ." installs what a setup.py declares.
+            if not manifest and path.suffix not in (".txt", ".in", ".py"):
+                continue
+            if path.suffix == ".py" and path.name != "setup.py":
                 continue
             if (
                 mode not in ("100644", "100755")

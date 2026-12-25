@@ -8,6 +8,10 @@ on:
       - '**/pylock*.toml'
       - '**/uv.lock'
       - '**/poetry.lock'
+      - '**/pdm.lock'
+      - '**/Pipfile.lock'
+      - '**/setup.cfg'
+      - '**/setup.py'
 permissions:
   contents: read
 jobs:

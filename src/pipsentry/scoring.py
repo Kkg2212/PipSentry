@@ -6,6 +6,8 @@ WEIGHTS = {
     # Registry and name signals
     "missing": 70,
     "missing_release": 70,
+    # The project name was guessed from an import, so a miss proves nothing.
+    "unresolved_import": 0,
     "known_vulnerability": 70,
     "hash_mismatch": 100,
     "yanked": 60,

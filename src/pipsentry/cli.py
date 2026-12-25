@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from packaging.requirements import Requirement
-from packaging.utils import InvalidName
+from packaging.utils import InvalidName, canonicalize_name
 from packaging.version import Version
 
 from pipsentry import __version__
@@ -19,7 +19,7 @@ from pipsentry.checks.typos import TyposquatCheck
 from pipsentry.extract import (
     ExtractionResult,
     extract_manifest,
-    extract_source,
+    extract_project,
 )
 from pipsentry.models import Finding, Target, named_targets
 from pipsentry.pypi_client import PyPIClient, PyPIError
@@ -74,9 +74,7 @@ def inspect_packages(
             errors.append(f"{label}: invalid package name. Supply a PyPI project name.")
             continue
         logger.info("Inspecting %s", name)
-        report = {}
-        if target.specifier:
-            report["specifier"] = target.specifier
+        report = target.describe()
         if not target.public and client is not None:
             findings.append(
                 Finding("incomplete", "Non-default source. Public PyPI lookup skipped.")
@@ -87,7 +85,16 @@ def inspect_packages(
         try:
             project = client.get(name)
             if project is None:
-                findings.extend(existence.run(name))
+                if target.guessed:
+                    findings.append(
+                        Finding(
+                            "unresolved_import",
+                            "Undeclared import with no PyPI project of that name. It "
+                            "may be a local or renamed module.",
+                        )
+                    )
+                else:
+                    findings.extend(existence.run(name))
             else:
                 history = release_history(project)
                 findings.extend(existence.run(name, history))
@@ -123,7 +130,7 @@ def _report(findings: list[Finding], metadata: dict) -> dict:
 def extract(path: Path) -> ExtractionResult:
     """Pick an extractor based on what kind of path this is."""
     if path.is_dir() or path.suffix == ".py":
-        return extract_source(path)
+        return extract_project(path)
     # ``-r ../common.txt`` is fine inside the project you're in, but not outside it.
     cwd = Path.cwd().resolve()
     boundary = cwd if path.resolve().is_relative_to(cwd) else path.parent
@@ -282,12 +289,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         for index, value in enumerate(args.package, 1):
             try:
                 req = Requirement(value)
-                if req.url or req.marker:
+                if req.url:
                     raise ValueError
                 for clause in req.specifier:
                     if clause.operator == "===":
                         Version(clause.version)
-                result.add(req.name, "", index, str(req.specifier))
+                result.add(
+                    req.name,
+                    "",
+                    index,
+                    str(req.specifier),
+                    extras=frozenset(map(canonicalize_name, req.extras)),
+                    marker=str(req.marker or ""),
+                )
             except (ValueError, RecursionError):
                 warnings.append(
                     f"Argument {index}: Invalid requirement. Supply a PyPI name and optional version specifier."

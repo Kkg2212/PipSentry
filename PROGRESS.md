@@ -29,6 +29,13 @@ This file records decisions, evidence and open items. Newest evidence goes under
    accepted as harmless. pip also accepts abbreviated long options (`--extra-index https://...`).
 4. Python 3.15 strips leading whitespace from `.pth` lines, so an indented `import` line runs.
 
+## Tests changed for intentional behavior changes
+
+| Test | Change | Reason |
+|---|---|---|
+| `test_extract::test_requirements_include_constraints_and_invalid_lines` | `urllib3` is now a constraint, not a package | `-c` files only limit versions (1.2) |
+| `test_extract::test_harmless_pip_options_are_accepted` | `--pre` is carried to the target instead of warned about | `--pre` is supported (1.2) |
+
 ## Decisions
 
 - Work happens on branch `trust-gate-overhaul`. Nothing is pushed, tagged or published.
