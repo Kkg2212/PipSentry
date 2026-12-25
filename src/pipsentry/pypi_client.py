@@ -32,10 +32,16 @@ TTL = {
     "metadata": 3600,
     "index": 3600,
     "missing": 600,
+    "osv": 3600,
     "provenance": 7 * 86400,
     "core-metadata": 30 * 86400,
 }
 SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
+OSV_URL = "https://api.osv.dev/v1/query"
+OSV_FIELDS = (
+    *("id", "aliases", "withdrawn", "severity", "affected", "database_specific"),
+)
+MAX_PAGES = 20
 _SHA256 = re.compile(r"[a-fA-F0-9]{64}")
 
 
@@ -400,6 +406,51 @@ class PyPIClient:
             return data
 
         return self._cached("provenance", path, load)[0]
+
+    def osv(self, package: str, version: str) -> list[dict]:
+        """Every OSV record for one release. OSV splits long answers into pages."""
+        name = canonicalize_name(package, validate=True)
+
+        def load():
+            found, token = [], None
+            for _ in range(MAX_PAGES):
+                query = {
+                    "package": {"name": name, "ecosystem": "PyPI"},
+                    "version": version,
+                    **({"page_token": token} if token else {}),
+                }
+                try:
+                    reply = self.transport.fetch(
+                        OSV_URL,
+                        limit=MAX_JSON,
+                        seconds=MAX_SECONDS,
+                        headers={"Content-Type": "application/json"},
+                        data=json.dumps(query).encode(),
+                    )
+                    if reply.status != 200:
+                        raise PyPIError(f"OSV returned HTTP status {reply.status}")
+                    page = json.loads(reply.body)
+                    records = page.get("vulns") or []
+                    token = page.get("next_page_token")
+                    found += [_fields(r, OSV_FIELDS) for r in records]
+                except FetchError as exc:
+                    raise PyPIError(f"Could not query OSV for {name}: {exc}") from None
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    raise PyPIError("OSV sent an unreadable answer") from None
+                if not token:
+                    return found
+            raise PyPIError("OSV returned too many pages")
+
+        def check(value):
+            if not isinstance(value, list) or not all(
+                isinstance(r, dict) for r in value
+            ):
+                raise TypeError
+            return value
+
+        value, stored = self._cached("osv", f"{name}=={version}", load, check)
+        self._ages[name, "osv"] = stored
+        return value
 
     def core_metadata(self, file: dict) -> str:
         """A wheel's METADATA, served separately (PEP 658) and checked by digest."""

@@ -1,10 +1,11 @@
 """Select exactly the requested PyPI release and check its security metadata."""
 
-import re
+from collections.abc import Iterable
 from dataclasses import replace
 
 from packaging.version import Version
 
+from pipsentry.checks.advisories import advisories
 from pipsentry.environment import Environment
 from pipsentry.models import Finding, Target
 from pipsentry.pypi_client import PyPIClient, PyPIError
@@ -63,80 +64,15 @@ def index_entry(file: dict, wheel: bool) -> dict:
     }
 
 
-def _ids(values: list) -> set[str]:
-    return {
-        s
-        for s in values
-        if isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9][-a-zA-Z0-9_.+!]{0,99}", s)
-    }
-
-
-def advisories(release: dict) -> list[Finding]:
-    """Collapse multiple advisory IDs for the same issue, with no free text from PyPI."""
-    version = release["info"].get("version")
-    entries = release.get("vulnerabilities")
-    if entries is None or not version:
-        return [
-            Finding(
-                "incomplete",
-                "No PyPI advisory coverage was returned for the selected release.",
-            )
-        ]
-    groups: list[tuple[set[str], set[str]]] = []
-    seen = {}
-    malformed = False
-    for entry in entries:
-        if entry.get("withdrawn"):
-            if not isinstance(entry["withdrawn"], str):
-                malformed = True
-            continue
-        aliases = entry.get("aliases") or []
-        fixes = entry.get("fixed_in") or []
-        if not isinstance(aliases, list) or not isinstance(fixes, list):
-            malformed = True
-            aliases, fixes = [], []
-        identifiers = _ids([entry.get("id"), *aliases])
-        if not identifiers:
-            malformed = True
-            continue
-        existing = {seen[key] for key in identifiers if key in seen}
-        if existing:
-            idx = min(existing)
-            for other in existing - {idx}:
-                ids, versions = groups[other]
-                groups[idx][0].update(ids)
-                groups[idx][1].update(versions)
-                for key in ids:
-                    seen[key] = idx
-                ids.clear()
-                versions.clear()
-        else:
-            idx = len(groups)
-            groups.append((set(), set()))
-        groups[idx][0].update(identifiers)
-        groups[idx][1].update(_ids(fixes))
-        for key in identifiers:
-            seen[key] = idx
-    findings = []
-    for ids, fixes in groups:
-        if not ids:
-            continue
-        reason = f"PyPI advisory for {version} — {', '.join(sorted(ids)[:6])}"
-        if fixes:
-            reason += f". Reported fixes in {', '.join(sorted(fixes)[:6])}."
-        findings.append(Finding("known_vulnerability", reason))
-    if malformed:
-        findings.append(
-            Finding("incomplete", "PyPI returned incomplete advisory details.")
-        )
-    return findings
-
-
 def check_release(
-    target: Target, release: dict, files: list[dict]
+    target: Target,
+    release: dict,
+    files: list[dict],
+    osv: list[dict] | None = None,
+    available: Iterable[Version] = (),
 ) -> tuple[list[Finding], list[dict]]:
     """Limit archive selection to trusted hashes when the manifest supplies them."""
-    findings = advisories(release)
+    findings = advisories(release, osv, available)
     if release["info"].get("yanked") or (files and all(f.get("yanked") for f in files)):
         findings.append(
             Finding(

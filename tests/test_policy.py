@@ -116,6 +116,9 @@ def test_exit_codes_agree_between_surfaces(tmp_path, monkeypatch, capsys):
 class Registry:
     """Answers out of order and records how many requests overlap."""
 
+    def osv(self, name, version):
+        return []
+
     def __init__(self):
         self.active = self.peak = 0
         self.lock = threading.Lock()

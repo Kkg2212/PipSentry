@@ -1,0 +1,42 @@
+"""Verify PEP 740 attestations with Sigstore, if the optional extra is installed.
+
+The Sigstore client needs a dozen packages, some compiled, so it is not a dependency of
+the scanner itself. Without it, reports say that signatures were not verified. PyPI
+verifies them at upload, so what is left unchecked is PyPI's own word.
+"""
+
+import threading
+
+MISSING = (
+    "signature not verified here. Install pipsentry[attestations] to verify it "
+    "instead of relying on PyPI's check at upload."
+)
+_LOCK = threading.Lock()  # The trust root is one file on disk.
+
+
+def verify(provenance: dict, filename: str, sha256: str) -> tuple[str, str]:
+    """("verified" | "invalid" | "unavailable", reason)."""
+    try:
+        from pydantic import ValidationError
+        from pypi_attestations import (
+            AttestationError,
+            Distribution,
+            Provenance,
+            VerificationError,
+        )
+    except ImportError:
+        return "unavailable", MISSING
+    try:
+        parsed = Provenance.model_validate(provenance)
+        file = Distribution(name=filename, digest=sha256)
+        with _LOCK:
+            for bundle in parsed.attestation_bundles:
+                for attestation in bundle.attestations:
+                    attestation.verify(bundle.publisher, file)
+    except VerificationError:
+        return "invalid", "the signature, publisher or digest does not match."
+    except (AttestationError, ValidationError):
+        return "unavailable", "the attestation has a form that cannot be verified."
+    except Exception as exc:  # noqa: BLE001 - the trust root comes over the network
+        return "unavailable", f"verification did not finish ({type(exc).__name__})."
+    return "verified", ""

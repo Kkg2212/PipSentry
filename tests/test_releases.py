@@ -5,7 +5,8 @@ import json
 import pytest
 from conftest import simple_index
 
-from pipsentry.checks.releases import advisories, check_release, select_release
+from pipsentry.checks.advisories import advisories
+from pipsentry.checks.releases import check_release, select_release
 from pipsentry.cli import main
 from pipsentry.environment import Environment
 from pipsentry.models import Target
@@ -33,6 +34,9 @@ def release(version, **fields):
 
 
 class Registry:
+    def osv(self, name, version):
+        return []
+
     def __init__(self):
         self.calls = []
         self.project = release(

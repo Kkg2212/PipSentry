@@ -44,6 +44,9 @@ SIGNALS = {
     "linked_source": Signal(HIGH, HIGH, 60),
     # An installed command takes the name of pip, git, python and so on.
     "shadowed_command": Signal(HIGH, HIGH, 70),
+    "quarantined": Signal(HIGH, HIGH, 100),
+    "known_malware": Signal(HIGH, HIGH, 100),
+    "attestation_invalid": Signal(HIGH, HIGH, 95),
     # Behaviour chains
     "reverse_shell": Signal(HIGH, HIGH, 95),
     "environment_transfer": Signal(HIGH, HIGH, 90),
@@ -62,10 +65,14 @@ SIGNALS = {
     "import_execution": Signal(MEDIUM, MEDIUM, 40),
     "install_hook": Signal(MEDIUM, MEDIUM, 40),
     "dynamic_target": Signal(MEDIUM, MEDIUM, 40),
+    "publisher_changed": Signal(MEDIUM, MEDIUM, 45),
+    "lost_provenance": Signal(MEDIUM, MEDIUM, 40),
+    "recent_release": Signal(MEDIUM, HIGH, 35),
     # Python would run bytecode that has no source, or that it never checks.
     "bytecode_only": Signal(MEDIUM, HIGH, 40),
     "unchecked_bytecode": Signal(MEDIUM, HIGH, 40),
     # Context
+    "project_status": _low(10, HIGH),
     "release_gap": _low(20),
     "repo_mismatch": _low(20),
     "shell_download": _low(20),
@@ -96,6 +103,8 @@ SIGNALS = {
     "wheels_compared": _low(0, HIGH),
     # Compiled code is named, never analysed.
     "native_code": _low(0, HIGH),
+    # Provenance exists, but its signature was only checked by PyPI.
+    "unverified_provenance": _low(0, HIGH),
     # Nothing to parse: stubs, meta-packages, compiled-only wheels.
     "no_python_code": _low(0, HIGH),
 }
@@ -111,6 +120,7 @@ PARTIAL_SIGNALS = {
     "oversized_data",
     "native_code",
     "wheels_compared",
+    "unverified_provenance",
 }
 
 

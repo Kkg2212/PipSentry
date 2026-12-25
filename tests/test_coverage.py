@@ -75,6 +75,10 @@ class Hosts:
             "vulnerabilities": [],
         }
 
+    def post(self, url, data=None, headers=None, **_):
+        assert url == "https://api.osv.dev/v1/query"
+        return self.get(url)
+
     def get(self, url, headers=None, **_):
         self.urls.append(url)
         status, reply = 200, {}
@@ -83,6 +87,8 @@ class Hosts:
             body = json.dumps(self.index()).encode()
         elif "/pypi/" in url:
             body = json.dumps(self.project()).encode()
+        elif "osv.dev" in url:
+            body = b"{}"
         elif self.fail and self.fail in name:
             status, body = 404, b""
         else:

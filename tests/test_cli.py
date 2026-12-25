@@ -128,6 +128,7 @@ def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
                 "filename": item["filename"],
                 "url": item["url"],
                 "hashes": item["digests"],
+                "upload-time": "2020-01-01T00:00:00Z",
             }
         ],
     }
@@ -146,6 +147,10 @@ def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
             pass
 
     class Session:
+        def post(self, url, **kwargs):
+            assert url == "https://api.osv.dev/v1/query"
+            return Response(b"{}")
+
         def get(self, url, **kwargs):
             if url.startswith("https://pypi.org/simple/"):
                 return Response(json.dumps(index).encode())
@@ -293,6 +298,9 @@ def test_registry_outage_still_reports_typosquat():
 
 class Registry:
     """Just enough PyPI metadata for the registry checks to pass quietly."""
+
+    def osv(self, name, version):
+        return []
 
     def index(self, package):
         return simple_index(package, self.get(package)["releases"])

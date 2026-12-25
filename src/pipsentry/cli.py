@@ -19,6 +19,12 @@ from pipsentry import __version__
 from pipsentry.artifacts import differences
 from pipsentry.checks.registry import ExistenceCheck, MetadataCheck, release_history
 from pipsentry.checks.releases import check_release, index_entry, select_release
+from pipsentry.checks.trust import (
+    COOLDOWN_DAYS,
+    ProvenanceCheck,
+    cooldown,
+    project_status,
+)
 from pipsentry.checks.typos import TyposquatCheck
 from pipsentry.environment import EXAMPLES, Environment, TargetError
 from pipsentry.extract import (
@@ -47,6 +53,7 @@ from pipsentry.report import (
     sarif_report,
 )
 from pipsentry.scoring import PARTIAL_SIGNALS, is_incomplete, score_findings
+from pipsentry.selection import installable_wheels, parse_files, usable_files
 from pipsentry.static_analysis.analyzer import StaticAnalysisCheck, examine_local
 from pipsentry.static_analysis.facts import Facts
 from pipsentry.tree import Tree, resolve
@@ -62,6 +69,12 @@ class _ArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
+def _days(text: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,4}", text):
+        raise argparse.ArgumentTypeError("expected a number of days")
+    return int(text)
+
+
 def _iso(moment: float) -> str:
     return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -75,13 +88,16 @@ class _Inspector:
         download: bool,
         env: Environment | None,
         all_wheels: bool,
+        cooldown_days: int = COOLDOWN_DAYS,
     ):
         self.client = client
+        self.cooldown_days = cooldown_days
         self.env = env or Environment.current()
         self.typos = TyposquatCheck()
         if client is not None:
             self.existence = ExistenceCheck(client)
             self.metadata = MetadataCheck(client)
+            self.provenance = ProvenanceCheck(client)
             self.static = (
                 StaticAnalysisCheck(client, env=self.env, all_wheels=all_wheels)
                 if download
@@ -128,10 +144,13 @@ class _Inspector:
             else:
                 findings.extend(self.existence.run(name))
             return
+        index = self.client.index(name)
+        findings.extend(project_status(index["status"] if index else "active"))
+        if any(f.check == "quarantined" for f in findings):
+            return  # PyPI serves no files, so there is nothing else to check.
         history = release_history(project)
         findings.extend(self.existence.run(name, history))
         findings.extend(self.metadata.run(name, history))
-        index = self.client.index(name)
         chosen = select_release(project, index, target, self.client, self.env)
         if chosen is None:
             findings.append(
@@ -146,7 +165,12 @@ class _Inspector:
         version = release["info"].get("version")
         if version:
             report["version"] = version
-        signals, files = check_release(target, release, files)
+        osv, available = [], []
+        if version:
+            osv, available = self._trust(
+                target, Version(version), index, findings, report
+            )
+        signals, files = check_release(target, release, files, osv, available)
         findings.extend(signals)
         if self.static:
             found, coverage = self.static.examine(files)
@@ -156,6 +180,69 @@ class _Inspector:
             if len(coverage.facts) == 2:
                 changes = differences(coverage.facts["sdist"], coverage.facts["wheel"])
                 report["coverage"]["wheel_differences"] = changes
+
+    def _trust(
+        self,
+        target: Target,
+        version: Version,
+        index: dict,
+        findings: list[Finding],
+        report: dict,
+    ) -> tuple[list[dict], set[Version]]:
+        """Advisories, release age and provenance. One failed lookup is one gap.
+
+        Returns OSV's records and the versions that could be installed instead.
+        """
+        name = target.name
+        files = parse_files(name, index["files"])
+        here = usable_files(files, Target(name), self.env)
+        considered = [
+            f
+            for f in here
+            if f.version == version
+            and (not target.hashes or f["sha256"] in target.hashes)
+        ]
+        osv: list[dict] = []
+
+        def lookup(run) -> None:
+            try:
+                run()
+            except PyPIError as exc:
+                findings.append(Finding("incomplete", str(exc)))
+
+        def known() -> None:
+            osv.extend(self.client.osv(name, str(version)))
+
+        def age() -> None:
+            findings.extend(
+                cooldown(
+                    self.client,
+                    name,
+                    version,
+                    files,
+                    considered,
+                    days=self.cooldown_days,
+                    now=datetime.now(UTC),
+                )
+            )
+
+        def built() -> None:
+            # The files that would be used: the best wheel and the source archive.
+            wheels = installable_wheels(considered, self.env)[:1]
+            chosen = wheels + [f for f in considered if not f.wheel][:1]
+            found, report["provenance"] = self.provenance.run(
+                name, version, files, chosen
+            )
+            findings.extend(found)
+
+        for step in (known, age, built):
+            lookup(step)
+        return osv, {
+            f.version
+            for f in here
+            if not f["yanked"]
+            and (version.is_prerelease or not f.version.is_prerelease)
+        }
 
     def build_requirements(self, facts: Facts | None) -> list[Finding]:
         """pip downloads and runs these to build the sdist."""
@@ -204,6 +291,7 @@ def inspect_packages(
     *,
     env: Environment | None = None,
     all_wheels: bool = False,
+    cooldown_days: int = COOLDOWN_DAYS,
 ) -> tuple[dict, list[str]]:
     """Inspect every target, a few at a time. Results are always in name order."""
     targets = (
@@ -212,7 +300,7 @@ def inspect_packages(
         else {name: Target(name) for name in packages}
     )
     ordered = sorted(targets.items())
-    inspector = _Inspector(client, download, env, all_wheels)
+    inspector = _Inspector(client, download, env, all_wheels, cooldown_days)
     if client is None or len(ordered) < 2:
         results = [inspector.run(label, target) for label, target in ordered]
     else:
@@ -371,6 +459,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             help="Download and read every wheel, not only the one for the target",
         )
         command.add_argument(
+            "--cooldown",
+            type=_days,
+            default=COOLDOWN_DAYS,
+            metavar="DAYS",
+            help="Flag releases newer than this, pinned or not (default: %(default)s, "
+            "0 turns it off)",
+        )
+        command.add_argument(
             "--no-deps",
             dest="deps",
             action="store_false",
@@ -516,6 +612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             download=args.download and not args.offline,
             env=env,
             all_wheels=args.all_wheels,
+            cooldown_days=args.cooldown,
         )
         warnings.extend(errors)
 

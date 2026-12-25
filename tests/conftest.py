@@ -29,7 +29,7 @@ def simple_index(name, releases, digest="a" * 64, **fields):
                 "url": f"https://files.pythonhosted.org/{name}-{version}.tar.gz",
                 "sha256": digest,
                 "size": 100,
-                "upload_time": item.get("upload_time_iso_8601"),
+                "upload_time": item.get("upload_time_iso_8601", "2020-01-01T00:00:00Z"),
                 "yanked": bool(item.get("yanked")),
                 "requires_python": None,
                 "metadata_sha256": None,

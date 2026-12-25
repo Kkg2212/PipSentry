@@ -40,6 +40,8 @@ Changelog = "https://github.com/Kkg2212/PipSentry/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 # Only for "audit --require-auth" on macOS.
 auth = ["pyobjc-framework-LocalAuthentication>=11,<14; sys_platform == 'darwin'"]
+# Verifies Sigstore signatures. Sigstore needs a dozen packages, so it is a choice.
+attestations = ["pypi-attestations>=0.0.32,<0.1"]
 dev = ["pytest==9.2.0", "ruff==0.17.7"]
 
 [project.scripts]

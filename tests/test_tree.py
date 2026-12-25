@@ -19,6 +19,9 @@ class Registry:
     def __init__(self, projects, fail=()):
         self.projects, self.fail, self.calls = projects, set(fail), []
 
+    def osv(self, name, version):
+        return []
+
     def index(self, name):
         self.calls.append(name)
         if name in self.fail:
@@ -37,7 +40,7 @@ class Registry:
                     "url": f"https://files.pythonhosted.org/{name}-{version}",
                     "sha256": "a" * 64,
                     "size": 10,
-                    "upload_time": None,
+                    "upload_time": "2020-01-01T00:00:00Z",
                     "yanked": False,
                     "requires_python": None,
                     "metadata_sha256": None if sdist else "b" * 64,
