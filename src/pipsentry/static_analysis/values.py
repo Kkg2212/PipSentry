@@ -117,6 +117,8 @@ def _same(a: Value, b: Value) -> bool:
 
 def text(value: Value) -> str:
     """The text of a value, with ‹…› where it is not known. "" if nothing is known."""
+    if value.known and value.const is None:
+        return ""  # Not a path, a name or a command.
     if value.known:
         if isinstance(value.const, bytes):
             return value.const.decode("latin-1")

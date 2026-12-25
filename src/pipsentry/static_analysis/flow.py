@@ -263,6 +263,7 @@ class Partial:
 _MODULE_DETAILS = frozenset(
     {
         "__dict__",
+        "__package__",
         "__name__",
         "__file__",
         "__path__",
@@ -1366,6 +1367,11 @@ class Flow:
                 exact, items = False, [Value()]
             self.unrolled += len(items) if len(items) > 1 else 0
             for item in items:
+                if "environment" in item.taints and any(map(_by_prefix, part.ifs)):
+                    # A few variables chosen by name are like one secret.
+                    taints = dict(item.taints)
+                    taints["secret"] = taints.pop("environment")
+                    item = Value(sym=item.sym, taints=taints)
                 self.assign(part.target, item, inner, node)
                 for test in part.ifs:
                     # Which items pass is not worked out.
@@ -1943,8 +1949,12 @@ class Flow:
         results = []
         for option in each(code):
             taints = {**self.taints(option), **code.taints}
-            hidden = self.rules.executes(taints, frame, node)
             source = option.const if option.known else self.skeleton(option)
+            # In fixed code around a gap, the gap is a name or a value.
+            template = not option.known and source is not None
+            hidden = self.rules.executes(
+                taints, frame, node, template=template, known=option.known
+            )
             if isinstance(source, bytes):
                 source = source.decode("utf-8", "replace")
             origin = option.ref[1] if isinstance(option.ref, tuple) else ""
@@ -2113,7 +2123,25 @@ class Flow:
 
 def _shown(value: Value) -> str:
     """The text of a value inside a longer text. Known empty text stays empty."""
-    return text(value) if value.known else text(value) or "‹?›"
+    if value.known:
+        return "None" if value.const is None else text(value)
+    return text(value) or "‹?›"
+
+
+def _by_prefix(test: ast.expr) -> bool:
+    """``name.startswith("DEMO_")``, also as part of ``and`` and ``or``."""
+    if isinstance(test, ast.BoolOp):
+        enough = any if isinstance(test.op, ast.And) else all
+        return enough(map(_by_prefix, test.values))
+    return (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Attribute)
+        and test.func.attr == "startswith"
+        and len(test.args) == 1
+        and isinstance(test.args[0], ast.Constant)
+        and isinstance(test.args[0].value, str)
+        and len(test.args[0].value) >= 4
+    )
 
 
 def _plain(taints: Taints) -> Taints:

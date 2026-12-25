@@ -257,6 +257,8 @@ _CATCHERS = re.compile(
     r"|ngrok(?:-free)?\.(?:io|app)|trycloudflare\.com))\b",
     re.IGNORECASE,
 )
+# "T00000000/B00000000/XXXXXXXX…" is how manuals write one.
+_EXAMPLE_TOKEN = re.compile(r"/(?:([xX0*.])\1{7,}|T0{8,}/B0{8,})")
 
 
 _CATCHER_WORDS = (
@@ -277,7 +279,7 @@ def catches_data(text: str) -> bool:
         return False
     lowered = text.lower()
     return any(word in lowered for word in _CATCHER_WORDS) and bool(
-        _CATCHERS.search(text)
+        _CATCHERS.search(_EXAMPLE_TOKEN.sub("/", text))
     )
 
 
@@ -949,9 +951,9 @@ GENERATED_PTH = re.compile(
     r"import sys, ?types, ?os; ?(?:has_mfs = sys\.version_info > \(3, 5\); ?)?"
     r"p = os\.path\.join\((?:sys\._getframe\(1\)\.f_locals\['sitedir'\]|root), "
     r"\*" + _PARTS + r"\); ?"
-    r"(?:importlib = has_mfs and __import__\('importlib\.util'\); ?"
-    r"has_mfs and __import__\('importlib\.machinery'\); ?"
-    r"m = has_mfs and sys\.modules\.setdefault\('[\w.]+', "
+    r"(?:importlib = (?:has_mfs and )?__import__\('importlib\.util'\); ?"
+    r"(?:has_mfs and )?__import__\('importlib\.machinery'\); ?"
+    r"m = (?:has_mfs and )?sys\.modules\.setdefault\('[\w.]+', "
     r"importlib\.util\.module_from_spec\(importlib\.machinery\.PathFinder\.find_spec"
     r"\('[\w.]+', \[os\.path\.dirname\(p\)\]\)\)\); ?m = m or |"
     r"ie = os\.path\.exists\(os\.path\.join\(p, ?'__init__\.py'\)\); ?m = not ie and )"

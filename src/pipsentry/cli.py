@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import InvalidName, canonicalize_name
 from packaging.version import Version
 
@@ -184,6 +185,18 @@ def _iso(moment: float) -> str:
     return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _not_installable(name, target, index, env) -> tuple[str, str]:
+    """A version that does not exist is an error. One for other systems is a gap."""
+    wanted = SpecifierSet(target.specifier)
+    versions = parse_files(name, index["files"]) if index else []
+    if any(wanted.contains(f.version, prereleases=True) for f in versions):
+        return "incomplete", (
+            f"No release of {name}{target.specifier} fits {env.name}, so there was "
+            "nothing to check. Choose the system you install on with --target."
+        )
+    return "missing_release", f"PyPI has no release of {name}{target.specifier}."
+
+
 class _Inspector:
     """Every check for one target. Shared by all lookup threads, so it keeps no state."""
 
@@ -274,9 +287,7 @@ class _Inspector:
         if chosen is None:
             findings.append(
                 Finding(
-                    "missing_release",
-                    f"No PyPI release of {name}{target.specifier} can be installed on "
-                    f"{self.env.name}.",
+                    *_not_installable(name, target, index, self.env),
                 )
             )
             return

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from pipsentry.models import Finding
-from pipsentry.scoring import INCOMPLETE_SIGNALS
+from pipsentry.scoring import INCOMPLETE_SIGNALS, rate
 from pipsentry.static_analysis.behaviour import AUTOMATIC
 from pipsentry.static_analysis.facts import (
     NATIVE,
@@ -1224,14 +1224,19 @@ def unused_build(finding: Finding, installed: set[str] | None = None) -> Finding
     dropped: a proven chain of behaviour stays worth a review.
     """
     absent = bool(installed and finding.file and not in_wheel(finding.file, installed))
+    if finding.trace and installed and not absent:
+        # Nothing starts this chain of calls if its first file is not installed.
+        first = finding.trace[0].rpartition(":")[0]
+        absent = not in_wheel(f"{finding.file.partition('/')[0]}/{first}", installed)
     if finding.context != "install" and not absent:
         return finding
     if finding.check in ("incomplete", "unreadable_source"):
         reason = f"{finding.reason.rstrip('.')}. pip uses the wheel here instead."
         return replace(finding, check="skipped_source", reason=reason)
-    if finding.context not in AUTOMATIC:
-        return finding
-    severity = "medium" if finding.severity == "high" else "low"
+    rated = rate({"check": finding.check, "severity": finding.severity}).severity
+    # Code that is neither installed nor started has nobody to call it.
+    starts = finding.context in AUTOMATIC
+    severity = "medium" if rated == "high" and starts else "low"
     reason = f"{finding.reason.rstrip('.')}. pip uses the wheel here instead."
     return replace(finding, severity=severity, reason=reason)
 
@@ -1313,14 +1318,26 @@ class StaticAnalysisCheck:
         if self.all_wheels:
             chosen, others = chosen + others, []
         findings: list[Finding] = []
-        seen: set[tuple] = set()
+        seen: dict[tuple, int] = {}
+
+        def points(finding: Finding) -> int:
+            return rate({"check": finding.check, "severity": finding.severity}).points
 
         def add(items: list[Finding]) -> None:
-            # Most wheels hold the same code as the sdist. Only report what the
-            # wheel adds, which is the interesting part anyway.
-            new = [f for f in items if f.file is None or _fingerprint(f) not in seen]
-            seen.update(_fingerprint(f) for f in new)
-            findings.extend(f for f in new if f not in findings)
+            # Most wheels hold the same code as the sdist. Report each place once, in
+            # the archive where it is most serious.
+            before = dict(seen)
+            for item in items:
+                if item.file is None:
+                    if item not in findings:
+                        findings.append(item)
+                    continue
+                key = _fingerprint(item)
+                if key not in before:
+                    seen[key] = len(findings)
+                    findings.append(item)
+                elif points(item) > points(findings[before[key]]):
+                    findings[before[key]] = item
 
         primary = None
         usable = has_usable_wheel(files, self.env)

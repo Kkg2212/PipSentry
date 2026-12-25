@@ -4,10 +4,12 @@ import hashlib
 import io
 import json
 import re
+import tarfile
 import zipfile
 from types import MappingProxyType
 
 import pytest
+from conftest import make_wheel
 
 from pipsentry.cli import main
 from pipsentry.environment import Environment
@@ -247,8 +249,9 @@ def test_no_installable_file_for_the_target_is_said_plainly(
     hosts = Hosts(release([{}]), **{"requires-python": ">=3.14"})
     code, _, report = run(tmp_path, monkeypatch, capsys, hosts)
     assert code == 1
-    [finding] = [f for f in report["findings"] if f["check"] == "missing_release"]
+    [finding] = [f for f in report["findings"] if f["check"] == "incomplete"]
     assert "3.12-linux-x86_64" in finding["reason"]
+    assert report["verdict"] == "INCOMPLETE"
 
 
 def test_what_the_wheel_leaves_out_counts_less():
@@ -269,6 +272,58 @@ def test_what_the_wheel_leaves_out_counts_less():
     assert seen("demo-1/tests/a.py") == ("import_execution", "low")
     # A proven chain is still worth a look, for people who build from source.
     assert seen("demo-1/doc/conf.py", "remote_execution", "high")[1] == "medium"
+    waits = seen("demo-1/tests/a.py", "decoded_execution", "high", "deferred")
+    assert waits[1] == "low"
     assert seen("demo-1/bad.py", "unreadable_source", "", "")[0] == "skipped_source"
     assert seen("demo-1/demo/a.py", "unreadable_source", "", "")[0] != "skipped_source"
     assert seen(None, "incomplete", "", "")[0] == "incomplete"
+
+
+def test_code_that_only_an_example_reaches_counts_less():
+    from pipsentry.models import Finding
+    from pipsentry.static_analysis.analyzer import unused_build
+
+    installed = {"demo/a"}
+
+    def severity(first):
+        finding = Finding(
+            "import_execution",
+            "R.",
+            "demo-1/demo/a.py",
+            3,
+            severity="medium",
+            context="import",
+            trace=(f"{first}:1", "demo/a.py:2"),
+        )
+        return unused_build(finding, installed).severity
+
+    assert severity("examples/x.py") == "low"
+    assert severity("demo/a.py") == "medium"
+
+
+def test_the_source_archive_cannot_hide_what_the_wheel_does(pypi, capsys):
+    """An example that reaches the same line gives it a lower rating in the sdist."""
+    code = "import subprocess\ndef go():\n    subprocess.run(['demo'])\n"
+    sdist = io.BytesIO()
+    files = {
+        "examples/a.py": "from demo.core import go\ngo()\n",
+        "demo/__init__.py": "",
+        "demo/core.py": code,
+        "PKG-INFO": "Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n",
+    }
+    with tarfile.open(fileobj=sdist, mode="w:gz") as archive:
+        for name, text in files.items():
+            member = tarfile.TarInfo(f"demo-1.0/{name}")
+            member.size = len(text)
+            archive.addfile(member, io.BytesIO(text.encode()))
+    wheel = make_wheel(
+        "demo",
+        "1.0",
+        {"demo/__init__.py": "from .core import go\ngo()\n", "demo/core.py": code},
+    )
+    pypi({"demo": {"1.0": {**wheel, "demo-1.0.tar.gz": sdist.getvalue()}}})
+    main(["check", "demo", "--json"])
+    report = json.loads(capsys.readouterr().out)["packages"]["demo"]
+    assert report["verdict"] == "REVIEW"
+    [hit] = [f for f in report["findings"] if f["check"] == "import_execution"]
+    assert hit["severity"] == "medium" and ".whl/" in hit["file"]

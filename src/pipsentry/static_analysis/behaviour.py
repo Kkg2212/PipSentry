@@ -94,7 +94,7 @@ _QUERIES = words(
     """
     uname ldconfig lsb_release sw_vers xcrun xcode-select getconf which where
     tput stty locale ldd sysctl arch hostnamectl dpkg-architecture dpkg-query
-    file
+    file pg_config pkg-config fc-list fc-match system_profiler pgrep ps
     """
 )
 _GIT_QUERIES = words(
@@ -479,25 +479,36 @@ class Rules:
         if "socket" in taints:
             frame.marks.add("redirected")
 
-    def executes(self, taints: Taints, frame: Frame, node) -> bool:
-        """``exec`` of data. True if where it came from is already reported."""
+    def executes(
+        self,
+        taints: Taints,
+        frame: Frame,
+        node,
+        *,
+        template: bool = False,
+        known: bool = True,
+    ) -> bool:
+        """``exec`` of data. True if where it came from is already reported.
+
+        With ``template``, only gaps in fixed code hold the data. Text that was merely
+        put together from pieces is decoded code if it is ``known``, and generated code
+        otherwise.
+        """
+        severity = self.level(MEDIUM, LOW, LOW) if template else HIGH
         if "downloaded" in taints:
-            self.report(
-                REMOTE_EXEC,
-                "Downloaded data is run as Python code",
-                self.level(HIGH, HIGH, HIGH),
-                frame,
-                node,
-            )
+            what = "Python code built with downloaded data is run"
+            if not template:
+                what = "Downloaded data is run as Python code"
+            self.report(REMOTE_EXEC, what, severity, frame, node)
             return True
-        if "decoded" in taints or "scrambled" in taints:
-            self.report(
-                DECODED_EXEC,
-                "Code that was stored encoded is decoded and run",
-                HIGH,
-                frame,
-                node,
-            )
+        # Marks from pieces have no place of origin.
+        if taints.get("decoded") or (
+            known and ("decoded" in taints or "scrambled" in taints)
+        ):
+            what = "Python code built with decoded data is run"
+            if not template:
+                what = "Code that was stored encoded is decoded and run"
+            self.report(DECODED_EXEC, what, severity, frame, node)
             return True
         return False
 
