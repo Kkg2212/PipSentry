@@ -35,6 +35,9 @@ This file records decisions, evidence and open items. Newest evidence goes under
 |---|---|---|
 | `test_extract::test_requirements_include_constraints_and_invalid_lines` | `urllib3` is now a constraint, not a package | `-c` files only limit versions (1.2) |
 | `test_extract::test_harmless_pip_options_are_accepted` | `--pre` is carried to the target instead of warned about | `--pre` is supported (1.2) |
+| `test_pypi_client::test_network_failure_is_not_reported_as_missing` | The fake fails on every attempt, and the attempt count is asserted | Connection errors are retried (1.4) |
+| `test_pypi_client::test_failed_requests_are_paced` | The retry happens inside one call | Same (1.4) |
+| `test_static_analysis::test_dropped_download_is_retried_...` | Gives up after `ATTEMPTS`, was 2. Renamed without "once" | Same (1.4) |
 
 ## Decisions
 

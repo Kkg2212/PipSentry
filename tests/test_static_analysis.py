@@ -7,10 +7,12 @@ import time
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 import requests
 
+from pipsentry.http import ATTEMPTS
 from pipsentry.scoring import is_incomplete, score_findings
 from pipsentry.static_analysis import analyzer
 from pipsentry.static_analysis.analyzer import (
@@ -117,14 +119,9 @@ def test_static_download_checks_digest_and_never_executes(tmp_path):
 
     class Response:
         status_code = 200
+        headers = MappingProxyType({})
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def raise_for_status(self):
+        def close(self):
             pass
 
         def iter_content(self, size):
@@ -377,14 +374,9 @@ def test_download_sandbox_always_cleaned(tmp_path, monkeypatch, failure):
 
     class Response:
         status_code = 302 if failure == "redirect" else 200
+        headers = MappingProxyType({})
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def raise_for_status(self):
+        def close(self):
             pass
 
         def iter_content(self, size):
@@ -410,6 +402,15 @@ def test_download_sandbox_always_cleaned(tmp_path, monkeypatch, failure):
         monkeypatch.setattr(analyzer, "MAX_ARCHIVE", 1)
     results = analyzer.StaticAnalysisCheck(Client(), Session()).run("fixture")
     assert bool(results) == bool(failure)
+    # Each failure must be reported for its own reason, not for a crash.
+    expected = {
+        "digest": "does not match",
+        "stream": "ConnectionError",
+        "redirect": "302",
+        "size": "size limit",
+    }
+    if failure:
+        assert expected[failure] in results[0].reason
     assert directories and all(not directory.exists() for directory in directories)
     assert not (tmp_path / "EXECUTED").exists()
 
@@ -487,14 +488,9 @@ class Downloads:
 
         class Response:
             status_code = 200
+            headers = MappingProxyType({})
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                pass
-
-            def raise_for_status(self):
+            def close(self):
                 pass
 
             def iter_content(self, size):
@@ -714,7 +710,7 @@ def test_only_the_top_level_setup_py_is_an_install_hook():
     assert "install_hook" not in signals(code, "pkg-1.0/mypyc/lib-rt/setup.py")
 
 
-def test_dropped_download_is_retried_once_without_logging_credentials(caplog):
+def test_dropped_download_is_retried_without_logging_credentials(caplog):
     caplog.set_level("DEBUG")
     wheel = wheel_bytes({"p/__init__.py": b'eval("1")\n'})
     item = release_file("bdist_wheel", "p-1-py3-none-any.whl", wheel)
@@ -735,7 +731,7 @@ def test_dropped_download_is_retried_once_without_logging_credentials(caplog):
     client = Client({"info": {}, "urls": [item]})
     found = StaticAnalysisCheck(client, Flaky(1)).run("p")
     assert [f.check for f in found] == ["dynamic_exec"]
-    offline = Flaky(2)
+    offline = Flaky(ATTEMPTS)
     found = StaticAnalysisCheck(client, offline).run("p")
     assert offline.failures == 0
     assert [f.check for f in found] == ["incomplete"]

@@ -16,4 +16,4 @@ def forbid_network(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_retry_delay(monkeypatch):
-    monkeypatch.setattr("pipsentry.static_analysis.analyzer.RETRY_DELAY", 0)
+    monkeypatch.setattr("pipsentry.http.BACKOFF", 0)

@@ -114,20 +114,12 @@ def test_all_cli_paths(tmp_path, monkeypatch, capsys, command, mode):
 
         def __init__(self, data):
             self.data = data
+            self.headers = {}
 
         def iter_content(self, size):
             yield self.data
 
         def close(self):
-            pass
-
-        def raise_for_status(self):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
             pass
 
     class Session:

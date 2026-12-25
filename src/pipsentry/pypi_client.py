@@ -1,13 +1,11 @@
-"""Bounded, rate-limited PyPI project and release metadata lookups."""
+"""Bounded PyPI lookups: project and release JSON, the Simple index and provenance."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import logging
-import math
-import os
-import tempfile
+import re
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,18 +15,32 @@ from urllib.parse import quote
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-from pipsentry import __version__
+from pipsentry.cache import DiskCache, default_root
+from pipsentry.http import FetchError, Transport
 
 if TYPE_CHECKING:
     import requests
 
-logger = logging.getLogger(__name__)
 MAX_JSON = 64 * 1024 * 1024
-MAX_CACHE_ENTRY = 4 * 1024 * 1024
-MAX_CACHE = 32 * 1024 * 1024
-MAX_CACHE_FILES = 2048
+MAX_CACHE = 256 * 1024 * 1024
 MAX_SECONDS = 60
-USER_AGENT = {"User-Agent": f"PipSentry/{__version__}"}
+MAX_METADATA = 4 * 1024 * 1024
+# Seconds an answer may be reused. Advisories, new releases and quarantine arrive
+# at any time, so anything that carries them expires within the hour. Files are
+# immutable on PyPI, so data tied to a file or a digest can be kept longer.
+TTL = {
+    "metadata": 3600,
+    "index": 3600,
+    "missing": 600,
+    "provenance": 7 * 86400,
+    "core-metadata": 30 * 86400,
+}
+SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
+_SHA256 = re.compile(r"[a-fA-F0-9]{64}")
+
+
+def _now() -> float:
+    return time.time()
 
 
 class PyPIError(Exception):
@@ -94,9 +106,26 @@ def _compact(data: dict, name: str, version: str | None) -> dict:
         raise PyPIError("Invalid yanked status")
     result = {
         "info": _fields(
-            info, ("name", "version", "project_urls", "home_page", "yanked")
+            info,
+            (
+                "name",
+                "version",
+                "project_urls",
+                "home_page",
+                "yanked",
+                "requires_python",
+                "requires_dist",
+                "provides_extra",
+                "dynamic",
+            ),
         )
     }
+    for key in ("requires_dist", "provides_extra", "dynamic"):
+        value = info.get(key)
+        if value is not None and (
+            not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+        ):
+            raise PyPIError("Invalid dependency metadata")
     if "urls" in data:
         files = data["urls"]
         if not isinstance(files, list) or any(
@@ -114,6 +143,8 @@ def _compact(data: dict, name: str, version: str | None) -> dict:
                     "packagetype",
                     "digests",
                     "yanked",
+                    "requires_python",
+                    "upload_time_iso_8601",
                 ),
             )
             for f in files
@@ -136,20 +167,67 @@ def _compact(data: dict, name: str, version: str | None) -> dict:
         result["vulnerabilities"] = [
             _fields(v, ("id", "aliases", "fixed_in", "withdrawn")) for v in entries
         ]
+    roles = data.get("ownership")
+    if isinstance(roles, dict):
+        people = roles.get("roles")
+        result["ownership"] = {
+            "organization": roles.get("organization"),
+            "users": sorted(
+                {
+                    r["user"]
+                    for r in (people if isinstance(people, list) else [])
+                    if isinstance(r, dict) and isinstance(r.get("user"), str)
+                }
+            ),
+        }
     return result
 
 
-def _retry_delay(value: str) -> float:
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        from email.utils import parsedate_to_datetime
+def _index_file(item: dict) -> dict:
+    """One Simple API file entry, reduced to the fields that decide installation."""
+    hashes = item.get("hashes")
+    digest = hashes.get("sha256") if isinstance(hashes, dict) else None
+    metadata = item.get("core-metadata") or item.get("data-dist-info-metadata")
+    checksum = metadata.get("sha256") if isinstance(metadata, dict) else None
+    filename, url = item.get("filename"), item.get("url")
+    if not isinstance(filename, str) or not isinstance(url, str):
+        raise PyPIError("Invalid file in the PyPI index")
+    python = item.get("requires-python")
+    size, uploaded = item.get("size"), item.get("upload-time")
+    return {
+        "filename": filename,
+        "url": url,
+        "sha256": digest.lower()
+        if isinstance(digest, str) and _SHA256.fullmatch(digest)
+        else None,
+        "size": size if isinstance(size, int) else None,
+        "upload_time": uploaded if isinstance(uploaded, str) else None,
+        # The Simple API uses a reason string or true for a yanked file.
+        "yanked": bool(item.get("yanked")),
+        "requires_python": python if isinstance(python, str) else None,
+        "metadata_sha256": checksum.lower()
+        if isinstance(checksum, str) and _SHA256.fullmatch(checksum)
+        else None,
+        "provenance": bool(item.get("provenance")),
+    }
 
-        try:
-            seconds = parsedate_to_datetime(value).timestamp() - time.time()
-        except (TypeError, ValueError, OverflowError, OSError):
-            return 60
-    return max(1, seconds) if math.isfinite(seconds) else 60
+
+def _compact_index(data: object, name: str) -> dict:
+    """Project status (PEP 792) and every file from the Simple API."""
+    if not isinstance(data, dict) or not isinstance(data.get("meta"), dict):
+        raise PyPIError("Invalid PyPI index response")
+    if str(data["meta"].get("api-version", "")).partition(".")[0] != "1":
+        raise PyPIError("Unsupported PyPI index version")
+    if canonicalize_name(str(data.get("name", ""))) != name:
+        raise PyPIError("PyPI returned a different project")
+    files = data.get("files")
+    if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+        raise PyPIError("Invalid PyPI index file list")
+    status = data.get("project-status")
+    status = status.get("status", "active") if isinstance(status, dict) else "active"
+    if not isinstance(status, str):
+        raise PyPIError("Invalid PyPI project status")
+    return {"status": status, "files": [_index_file(f) for f in files]}
 
 
 class PyPIClient:
@@ -160,17 +238,18 @@ class PyPIClient:
         cache_dir: Path | None = None,
         session: requests.Session | None = None,
         ttl: int = 86400,
+        transport: Transport | None = None,
     ):
-        import requests
-
-        root = cache_dir or Path.home() / ".cache" / "pipsentry"
-        self.cache_dir = root / "v2"
-        self.session = session or requests.Session()
+        self.transport = transport or Transport(session)
+        self.session = session
         self.ttl = ttl
-        self._next_request = 0.0
+        self.cache_dir = (cache_dir or default_root()) / "v3"
+        self.cache = DiskCache(
+            self.cache_dir, max_bytes=MAX_CACHE, clock=lambda: _now()
+        )
         self._memory: dict[tuple[str, str | None], dict | None] = {}
-        self._available = 0
-        self._slots = 0
+        self._ages: dict[tuple[str, str | None], float] = {}
+        self._lock = threading.Lock()
 
     def get(self, package: str, version: str | None = None) -> dict | None:
         """404 means absent. A failed request always raises PyPIError."""
@@ -178,160 +257,143 @@ class PyPIClient:
         if version is not None:
             version = str(Version(version))
         key = (name, version)
-        if key not in self._memory:
-            if len(self._memory) >= 2:
+        with self._lock:
+            if key in self._memory:
+                return self._memory[key]
+        value = self._fetch(name, version)
+        with self._lock:
+            while len(self._memory) >= 2:
                 del self._memory[next(iter(self._memory))]
-            self._memory[key] = self._fetch(name, version)
-        return self._memory[key]
+            self._memory[key] = value
+        return value
+
+    def fetched_at(self, package: str, version: str | None = None) -> float | None:
+        """When PyPI sent the data ``get`` returned, as Unix time."""
+        return self._ages.get((canonicalize_name(package), version))
 
     def _cache_path(self, name: str, version: str | None = None) -> Path:
-        # Fixed length on every filesystem, even with a long valid project name.
-        key = hashlib.sha256(f"{name}=={version or ''}".encode()).hexdigest()
-        return self.cache_dir / f"{key}.json"
+        return self.cache.path("metadata", f"{name}=={version or ''}")
+
+    def _cached(self, kind: str, key: str, load, check=lambda value: value):
+        """A fresh cached value, or ``load()`` stored for next time, and its age.
+
+        ``check`` validates again on the way out, so an old format is refetched.
+        """
+        entry = None
+        if self.ttl > 0:
+            entry = self.cache.get(kind, key, min(self.ttl, TTL[kind]))
+            if entry and entry.value is None:
+                entry = self.cache.get(kind, key, min(self.ttl, TTL["missing"]))
+        if entry:
+            try:
+                value = None if entry.value is None else check(entry.value)
+                return value, entry.stored
+            except (PyPIError, KeyError, TypeError, AttributeError, ValueError):
+                pass
+        value = load()
+        stored = _now()
+        if self.ttl > 0:
+            stored = self.cache.put(kind, key, value)
+        return value, stored
 
     def _fetch(self, name: str, version: str | None) -> dict | None:
-        path = self._cache_path(name, version)
-        if self.ttl > 0:
-            try:
-                if path.is_file() and not path.is_symlink():
-                    with path.open("rb") as handle:
-                        raw = handle.read(MAX_CACHE_ENTRY + 1)
-                    if len(raw) <= MAX_CACHE_ENTRY:
-                        cached = json.loads(raw)
-                        age = time.time() - cached["time"]
-                        if (
-                            0 <= age < self.ttl
-                            and cached["name"] == name
-                            and cached["version"] == version
-                        ):
-                            data = cached["data"]
-                            if data is None:
-                                return None
-                            return _compact(data, name, version)
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                OverflowError,
-                RecursionError,
-                PyPIError,
-            ):
-                pass
-        data = self._request(name, version)
-        if self.ttl > 0:
-            self._store(
-                path,
-                {"time": time.time(), "name": name, "version": version, "data": data},
-            )
-        return data
+        value, stored = self._cached(
+            "metadata",
+            f"{name}=={version or ''}",
+            lambda: self._request(name, version),
+            lambda data: _compact(data, name, version),
+        )
+        self._ages[name, version] = stored
+        return value
 
-    def _request(self, name: str, version: str | None) -> dict | None:
-        import requests
-
-        delay = self._next_request - time.monotonic()
-        if delay > 60:
-            raise PyPIError("PyPI requested a cooldown; try again later")
-        if delay > 0:
-            time.sleep(delay)
-        endpoint = quote(name, safe="")
-        if version is not None:
-            endpoint += "/" + quote(version, safe="")
-        logger.info("Querying PyPI for %s", endpoint)
-        response = None
+    def _json(self, path: str, name: str, accept: str) -> object:
         try:
-            started = time.monotonic()
-            response = self.session.get(
-                f"https://pypi.org/pypi/{endpoint}/json",
-                timeout=15,
-                stream=True,
-                allow_redirects=False,
-                headers=USER_AGENT,
+            reply = self.transport.fetch(
+                f"https://pypi.org/{path}",
+                limit=MAX_JSON,
+                seconds=MAX_SECONDS,
+                headers={"Accept": accept},
             )
-            if response.status_code in (429, 503):
-                self._next_request = time.monotonic() + _retry_delay(
-                    response.headers.get("Retry-After", "60")
-                )
-                raise PyPIError(
-                    "PyPI rate limited or temporarily unavailable; retry later"
-                )
-            if response.status_code == 404:
-                return None
-            if response.status_code != 200:
-                raise PyPIError(f"Unexpected PyPI HTTP status {response.status_code}")
-            raw = bytearray()
-            for chunk in response.iter_content(65536):
-                if time.monotonic() - started > MAX_SECONDS:
-                    raise PyPIError("PyPI metadata time limit exceeded")
-                if len(raw) + len(chunk) > MAX_JSON:
-                    raise PyPIError("PyPI JSON exceeds size limit")
-                raw.extend(chunk)
-            data = json.loads(raw)
-            del raw
-            return _compact(data, name, version)
-        except (
-            requests.RequestException,
-            ValueError,
-            RecursionError,
-            OverflowError,
-        ) as exc:
+        except FetchError as exc:
+            raise PyPIError(f"Could not query PyPI for {name}: {exc}") from None
+        if reply.status == 404:
+            return None
+        if reply.status != 200:
+            raise PyPIError(f"Unexpected PyPI HTTP status {reply.status}")
+        try:
+            return json.loads(reply.body)
+        except (ValueError, RecursionError) as exc:
             raise PyPIError(
                 f"Could not query PyPI for {name}: {type(exc).__name__}"
             ) from None
-        finally:
-            self._next_request = max(self._next_request, time.monotonic() + 0.2)
-            if response is not None:
-                response.close()
 
-    def _make_room(self, size: int) -> None:
-        """Evict expired entries, then the oldest. Only touch our own cache files."""
-        entries = []
-        total = 0
-        now = time.time()
-        for path in self.cache_dir.glob("*.json"):
-            if len(path.stem) != 64 or not all(
-                c in "0123456789abcdef" for c in path.stem
-            ):
-                continue
-            if path.is_symlink() or not path.is_file():
-                continue
-            stat = path.stat()
-            if now - stat.st_mtime >= self.ttl:
-                path.unlink(missing_ok=True)
-                continue
-            total += stat.st_size
-            entries.append((stat.st_mtime, path, stat.st_size))
-        entries.sort(reverse=True)
-        while entries and (total + size > MAX_CACHE or len(entries) >= MAX_CACHE_FILES):
-            _, old, length = entries.pop()
-            old.unlink(missing_ok=True)
-            total -= length
-        self._available = MAX_CACHE - total
-        self._slots = MAX_CACHE_FILES - len(entries)
-
-    def _store(self, path: Path, record: dict) -> None:
-        temporary = None
+    def _request(self, name: str, version: str | None) -> dict | None:
+        endpoint = quote(name, safe="")
+        if version is not None:
+            endpoint += "/" + quote(version, safe="")
+        data = self._json(f"pypi/{endpoint}/json", name, "application/json")
+        if data is None:
+            return None
         try:
-            raw = json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode()
-            if len(raw) > min(MAX_CACHE_ENTRY, MAX_CACHE):
-                return
-            self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if len(raw) > self._available or not self._slots:
-                self._make_room(len(raw))
-            with tempfile.NamedTemporaryFile(
-                dir=self.cache_dir, delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(raw)
-            os.replace(temporary, path)
-            temporary = None
-            self._available -= len(raw)
-            self._slots -= 1
-        except (OSError, ValueError, RecursionError):
-            logger.debug("Could not write cache")
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    logger.debug("Could not remove cache temporary file")
+            return _compact(data, name, version)
+        except (RecursionError, OverflowError) as exc:
+            raise PyPIError(
+                f"Could not query PyPI for {name}: {type(exc).__name__}"
+            ) from None
+
+    def index(self, package: str) -> dict | None:
+        """Project status and all files, including provenance and metadata digests."""
+        name = canonicalize_name(package, validate=True)
+
+        def load():
+            data = self._json(f"simple/{quote(name, safe='')}/", name, SIMPLE_JSON)
+            return None if data is None else _compact_index(data, name)
+
+        def check(value):
+            if not isinstance(value["status"], str) or not isinstance(
+                value["files"], list
+            ):
+                raise TypeError
+            return value
+
+        value, stored = self._cached("index", name, load, check)
+        self._ages[name, "index"] = stored
+        return value
+
+    def provenance(self, package: str, version: str, filename: str) -> dict | None:
+        """The PEP 740 provenance object for one file, or None when it has none."""
+        name = canonicalize_name(package, validate=True)
+        path = "/".join(quote(part, safe="") for part in (name, version, filename))
+
+        def load():
+            data = self._json(
+                f"integrity/{path}/provenance",
+                name,
+                "application/vnd.pypi.integrity.v1+json",
+            )
+            if data is not None and not isinstance(data, dict):
+                raise PyPIError("Invalid provenance response")
+            return data
+
+        return self._cached("provenance", path, load)[0]
+
+    def core_metadata(self, file: dict) -> str:
+        """A wheel's METADATA, served separately (PEP 658) and checked by digest."""
+        digest = file["metadata_sha256"]
+        if not digest:
+            raise PyPIError("The index has no separate metadata for this file")
+
+        def load():
+            try:
+                reply = self.transport.fetch(
+                    file["url"] + ".metadata", limit=MAX_METADATA
+                )
+            except FetchError as exc:
+                raise PyPIError(f"Could not fetch wheel metadata: {exc}") from None
+            if reply.status != 200:
+                raise PyPIError(f"Wheel metadata returned HTTP status {reply.status}")
+            if hashlib.sha256(reply.body).hexdigest() != digest:
+                raise PyPIError("Wheel metadata does not match its published SHA-256")
+            return reply.body.decode("utf-8", "replace")
+
+        return self._cached("core-metadata", digest, load)[0]

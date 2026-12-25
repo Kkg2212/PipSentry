@@ -10,7 +10,6 @@ import posixpath
 import re
 import tarfile
 import tempfile
-import time
 import tomllib
 import zipfile
 import zlib
@@ -67,8 +66,6 @@ MAX_MEMBERS = 50000
 # A signal scores once however often it appears, so a few examples are enough
 # evidence; an archive of millions of hits must not exhaust memory.
 MAX_EXAMPLES = 100
-# Seconds to wait before retrying a dropped download.
-RETRY_DELAY = 2
 # Wheel folders that install into site-packages, like the top of the wheel.
 _SITE_SCHEMES = ("purelib", "platlib")
 
@@ -690,10 +687,12 @@ class StaticAnalysisCheck:
     """Download the selected sdist and wheel from PyPI and inspect them as data."""
 
     def __init__(self, client: PyPIClient, session: requests.Session | None = None):
-        import requests
+        from pipsentry.http import Transport
 
         self.client = client
-        self.session = session or requests.Session()
+        # Share connections and pacing with the client unless a test supplies its own.
+        shared = getattr(client, "transport", None)
+        self.transport = Transport(session) if session or not shared else shared
 
     def run(self, package: str, files: list[dict] | None = None) -> list[Finding]:
         """Return static findings, or ``incomplete`` when something couldn't be read."""
@@ -732,7 +731,7 @@ class StaticAnalysisCheck:
 
     def _inspect(self, item: dict) -> list[Finding]:
         """Download one file into a temporary folder, verify it, then analyse it."""
-        import requests
+        from pipsentry.http import FetchError
 
         filename = item["filename"]
         if not filename.isprintable() or any(c in filename for c in "/\\:@?#"):
@@ -765,14 +764,7 @@ class StaticAnalysisCheck:
             with tempfile.TemporaryDirectory(prefix="pipsentry-") as directory:
                 target = Path(directory) / "download"
                 logger.info("Downloading %s for static analysis", filename)
-                try:
-                    sha256 = self._download(url, target)
-                except (requests.ConnectionError, requests.Timeout) as exc:
-                    # The file host sometimes drops a long download. One retry
-                    # after a short pause fixes that without hammering it.
-                    logger.info("Retrying %s after %s", filename, type(exc).__name__)
-                    time.sleep(RETRY_DELAY)
-                    sha256 = self._download(url, target)
+                sha256 = self._download(url, target)
                 if sha256 != digest.lower():
                     return [
                         Finding(
@@ -781,10 +773,9 @@ class StaticAnalysisCheck:
                         )
                     ]
                 return inspect_archive(target, filename)
-        except _LimitExceeded as exc:
-            return [Finding("incomplete", f"{filename}: {exc}")]
+        except (_LimitExceeded, FetchError) as exc:
+            return [Finding("incomplete", f"Could not inspect {filename}: {exc}")]
         except (
-            requests.RequestException,
             OSError,
             ValueError,
             TypeError,
@@ -799,27 +790,26 @@ class StaticAnalysisCheck:
 
     def _download(self, url: str, target: Path) -> str:
         """Save ``url`` to ``target``, capped at MAX_ARCHIVE. Returns its SHA-256."""
-        import requests
-
-        from pipsentry.pypi_client import USER_AGENT
-
         checksum = hashlib.sha256()
-        total = 0
-        started = time.monotonic()
-        with self.session.get(
-            url, stream=True, timeout=30, allow_redirects=False, headers=USER_AGENT
-        ) as response:
-            if response.status_code != 200:
-                raise requests.HTTPError(response=response)
-            with target.open("wb") as output:
-                for chunk in response.iter_content(65536):
-                    if time.monotonic() - started > 120:
-                        raise _LimitExceeded("Download time limit exceeded.")
-                    total += len(chunk)
-                    if total > MAX_ARCHIVE:
-                        raise _LimitExceeded("Archive exceeds the download size limit")
-                    checksum.update(chunk)
-                    output.write(chunk)
+
+        def start() -> Callable[[bytes], object]:
+            nonlocal checksum
+            checksum = hashlib.sha256()
+            output.seek(0)
+            output.truncate()
+
+            def write(chunk: bytes) -> None:
+                checksum.update(chunk)
+                output.write(chunk)
+
+            return write
+
+        with target.open("wb") as output:
+            reply = self.transport.fetch(
+                url, limit=MAX_ARCHIVE, seconds=120, start=start
+            )
+        if reply.status != 200:
+            raise _LimitExceeded(f"HTTP status {reply.status}")
         return checksum.hexdigest()
 
 

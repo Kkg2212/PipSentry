@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import requests
 
+from pipsentry.http import ATTEMPTS, HOSTS
 from pipsentry.pypi_client import PyPIClient, PyPIError
 
 INFO = {"name": "example", "version": "1"}
@@ -55,11 +56,12 @@ def test_corrupt_cache_is_not_trusted(tmp_path):
 
 def test_network_failure_is_not_reported_as_missing(tmp_path):
     session = Session(
-        [requests.ConnectionError("https://user:fake-token@example.invalid")]
+        [requests.ConnectionError("https://user:fake-token@example.invalid")] * ATTEMPTS
     )
     with pytest.raises(PyPIError, match="ConnectionError") as error:
         PyPIClient(tmp_path, session).get("example")
     assert "fake-token" not in str(error.value)
+    assert session.calls == ATTEMPTS
 
 
 def test_pypi_response_is_cached_offline(tmp_path):
@@ -113,13 +115,13 @@ def test_failed_requests_are_paced(tmp_path, monkeypatch):
     sleeps = []
     monkeypatch.setattr("pipsentry.pypi_client.time.monotonic", lambda: 100)
     monkeypatch.setattr("pipsentry.pypi_client.time.sleep", sleeps.append)
+    monkeypatch.setitem(HOSTS, "pypi.org", (1, 0.2))
     client = PyPIClient(
         tmp_path, Session([requests.ConnectionError(), Response(status=404)])
     )
-    with pytest.raises(PyPIError):
-        client.get("example")
+    # The retry happens inside one call and still waits for its turn.
     assert client.get("example") is None
-    assert sleeps == [pytest.approx(0.2)]
+    assert pytest.approx(0.2) in sleeps
 
 
 def test_long_retry_after_does_not_send_another_request(tmp_path):
