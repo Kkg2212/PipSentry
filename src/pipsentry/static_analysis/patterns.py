@@ -259,8 +259,26 @@ _CATCHERS = re.compile(
 )
 
 
+_CATCHER_WORDS = (
+    *("webhook", "api.telegram", "hooks.slack", "pipedream", ".oast", "interact.sh"),
+    *(
+        "burpcollab",
+        "requestcatcher",
+        "canarytokens",
+        "dnslog",
+        "ngrok",
+        "trycloudflare",
+    ),
+)
+
+
 def catches_data(text: str) -> bool:
-    return len(text) <= 20_000 and bool(_CATCHERS.search(text))
+    if len(text) > 20_000:
+        return False
+    lowered = text.lower()
+    return any(word in lowered for word in _CATCHER_WORDS) and bool(
+        _CATCHERS.search(text)
+    )
 
 
 def script_findings(
@@ -530,6 +548,24 @@ def _literal_code(node: ast.Call, name: str) -> bytes | None:
     return None
 
 
+_UNPARSED = frozenset({"unreadable_source", "skipped_source"})
+
+
+def python2_only(error: Exception) -> bool:
+    """True if the first error is one that every Python 3 gives.
+
+    The parser stops at the first error, so such a file cannot run on Python 3.
+    """
+    return isinstance(error, SyntaxError) and str(error.msg).startswith(
+        (
+            "Missing parentheses in call to 'print'",
+            "Missing parentheses in call to 'exec'",
+            "leading zeros in decimal integer literals",
+            "invalid decimal literal",
+        )
+    )
+
+
 def analyze_source(source: bytes, filename: str) -> list[Finding]:
     """Find suspicious calls, names, strings and data flow in one Python file."""
     return list(file_findings(source, filename, file_role(filename)))
@@ -551,7 +587,7 @@ def file_findings(
 
     local = list(_source_findings(source, filename, role, imports=imports))
     yield from local
-    if any(f.check == "unreadable_source" for f in local) or role == PTH_ROLE:
+    if not _UNPARSED.isdisjoint(f.check for f in local) or role == PTH_ROLE:
         return
     path = archive_relative(filename) if role != MODULE_ROLE else "module.py"
     build = role in (INSTALL_ROLE, BACKEND_ROLE)
@@ -600,7 +636,7 @@ def _source_findings(
         # ``type X = ...`` statements, for example, need Python 3.12.
         version = f"{sys.version_info.major}.{sys.version_info.minor}"
         yield Finding(
-            "unreadable_source",
+            "skipped_source" if python2_only(exc) else "unreadable_source",
             f"Could not parse Python source with Python {version} ({type(exc).__name__})",
             filename,
         )
@@ -790,7 +826,7 @@ def _source_findings(
         if code is None:
             return None
         found = list(_source_findings(code, filename, role, depth + 1))
-        if any(item.check == "unreadable_source" for item in found):
+        if not _UNPARSED.isdisjoint(item.check for item in found):
             return None
         return found
 

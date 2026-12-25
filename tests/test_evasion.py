@@ -184,11 +184,12 @@ def test_import_time_calls_only_count_where_the_import_reaches(tmp_path):
             if f.check == "import_execution"
         }
 
-    alone = ("low", "module")
-    assert calls(b"") == dict.fromkeys(places, alone)
+    alone = dict.fromkeys(places, ("low", "module"))
+    alone["vendor/tool-1.2/release.py"] = ("low", "bundled")
+    assert calls(b"") == alone
     reached = calls(b"from .tests import test_cli\n")
     assert reached == {
-        **dict.fromkeys(places, alone),
+        **alone,
         "pkg/tests/test_cli.py": ("medium", "import"),
     }
 

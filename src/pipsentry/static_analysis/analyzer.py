@@ -313,24 +313,6 @@ def _role(path: str, wheel: bool, scripts: BuildScripts) -> str:
     return STARTUP_ROLE if relative in STARTUP_MODULES else MODULE_ROLE
 
 
-def _importable(path: str, wheel: bool, packages: set[str]) -> bool:
-    """True if a module path can be imported once installed.
-
-    Source archives also carry vendored tools and helper scripts. Only top-level
-    modules and files inside a package (a folder with __init__.py) count, and
-    every part of the module name must be an identifier.
-    """
-    relative = archive_relative(path)
-    relative = _wheel_install_path(relative) if wheel else relative.removeprefix("src/")
-    if relative is None:
-        return False
-    parts = relative.split("/")
-    names = [*parts[:-1], parts[-1].removesuffix(".py")]
-    if not all(name.isidentifier() for name in names):
-        return False
-    return wheel or len(parts) == 1 or posixpath.dirname(path) in packages
-
-
 def _build_requires(content: bytes) -> list[str]:
     try:
         document = tomllib.loads(content.decode("utf-8-sig"))
@@ -540,17 +522,24 @@ def _tar_scripts(path: Path) -> BuildScripts:
 FLOW_LABEL = "Behaviour across files"
 # All of a package's source is kept while the archive is read. Bigger ones are rare.
 MAX_PROGRAM = 128 * 1024 * 1024
+MAX_DATA = 32 * 1024
+_DATA_SUFFIXES = (
+    *(".txt", ".dat", ".bin", ".pxi", ".in", ".tmpl", ".tpl", ".template", ".version"),
+    *("version", ".enc", ".data"),
+)
 
 
 class _Program:
     """The Python source of one archive, by the path it is installed at."""
 
     def __init__(self, wheel: bool):
-        self.wheel, self.size, self.dropped = wheel, 0, 0
+        self.wheel, self.size, self.dropped, self.data = wheel, 0, 0, 0
         self.files: dict[str, bytes] = {}
         self.names: dict[str, str] = {}
         self.install: list[str] = []
         self.scripts: list[str] = []
+        self.config = ""  # The text of pyproject.toml and setup.cfg.
+        self.outside: set[str] = set()  # Filled by findings().
 
     def add(self, path: str, name: str, role: str, content: bytes) -> None:
         self.size += len(content)
@@ -569,6 +558,47 @@ class _Program:
             self.install.append(where)
         self.files[where] = content
         self.names[where] = name
+
+    def add_data(self, path: str, name: str, size: int, read: Reader) -> None:
+        """Keep small text files, because code can pass one to exec."""
+        relative = archive_relative(path)
+        if relative == "setup.cfg" and not self.wheel:
+            self.config += read(MAX_SOURCE).decode("utf-8", "replace")
+        if (
+            size > MAX_DATA
+            or self.data > 4 * 1024 * 1024
+            or not relative.lower().endswith(_DATA_SUFFIXES)
+            or ".dist-info/" in relative
+            or ".egg-info/" in relative
+        ):
+            return
+        try:
+            content = read(MAX_DATA)
+        except (tarfile.TarError, zipfile.BadZipFile, OSError, ValueError, zlib.error):
+            return  # The main loop meets damaged archives in files that matter.
+        self.data += len(content)
+        where = _wheel_install_path(relative) if self.wheel else relative
+        if where and where not in self.files:
+            self.files[where] = content
+            self.names[where] = name
+
+    def package_dirs(self) -> set[str]:
+        """Folders that the build configuration names, in whatever setting."""
+        found = set()
+        for path in self.files:
+            folder = posixpath.dirname(path)
+            while folder:
+                found.add(folder)
+                folder = posixpath.dirname(folder)
+        return {
+            place
+            for folder in found
+            if re.search(rf"(?<![\w./-]){re.escape(folder)}(?![\w-])", self.config)
+            for place in (folder, posixpath.dirname(folder))
+        }
+
+    def not_installed(self) -> set[str]:
+        return {self.names[path] for path in self.outside}
 
     def findings(self, facts: Facts) -> Iterator[Finding]:
         from pipsentry.static_analysis.flow import analyze_program
@@ -594,6 +624,8 @@ class _Program:
             startup=facts.startup,
             commands=commands,
             scripts=self.scripts,
+            package_dirs=self.package_dirs(),
+            outside=self.outside,
         ):
             path = shown.get(finding.file or "")
             if path is not None and path not in lines:
@@ -798,7 +830,6 @@ def _inspect_files(
     findings: list[Finding] = []
     counts: dict[str, int] = {}
     unreadable: list[Finding] = []
-    unreadable_paths: list[str] = []
     blocking = False
     sources = total = 0
     seen = set()
@@ -828,6 +859,7 @@ def _inspect_files(
             if not _selected(name, not wheel):
                 for finding in members.other(name, path, size, read):
                     keep(finding)
+                program.add_data(path, name, size, read)
                 continue
             slashed = name.replace("\\", "/")
             if (
@@ -871,11 +903,13 @@ def _inspect_files(
             members.checksum(path, content)
             if not wheel and _build_config(path):
                 facts.build_requires = _build_requires(content)
+                program.config += content.decode("utf-8", "replace")
                 for finding in _build_findings(content, name):
                     keep(finding)
                 continue
             if role == PTH_ROLE:
                 facts.startup_files.append(archive_relative(path))
+                program.add(path, name, role, content)
                 for finding in guard(name, partial(_pth_findings, content, name)):
                     if finding.check == "unreadable_source":
                         finding = replace(finding, check="incomplete")
@@ -888,7 +922,6 @@ def _inspect_files(
                 if finding.check == "unreadable_source":
                     counts["unreadable_source"] = counts.get("unreadable_source", 0) + 1
                     blocking |= role in (INSTALL_ROLE, BACKEND_ROLE, STARTUP_ROLE)
-                    unreadable_paths.append(path)
                     if len(unreadable) < MAX_EXAMPLES:
                         unreadable.append(finding)
                 else:
@@ -923,6 +956,14 @@ def _inspect_files(
             findings[known] = finding
         else:
             keep(finding)
+    # A source archive also carries files that no installation gets.
+    away = program.not_installed()
+    for index, finding in enumerate(findings):
+        if finding.file in away and not finding.severity:
+            gap = finding.check == "incomplete"
+            check = "skipped_source" if gap else finding.check
+            counts["incomplete"] = counts.get("incomplete", 0) - gap
+            findings[index] = replace(finding, check=check, severity="low")
     for name, path, link in links:
         # A link to inspected code is fine, unless pip gives it a special role:
         # then that code runs at build or startup time instead of on import.
@@ -961,7 +1002,7 @@ def _inspect_files(
     if unreadable_count:
         # A small number of broken fixtures should not block a large package, and
         # source archives carry parser tests and templates that are never installed.
-        installed = sum(_importable(p, wheel, packages) for p in unreadable_paths)
+        installed = unreadable_count - sum(f.file in away for f in unreadable)
         blocking |= installed > sources * MAX_UNREADABLE_SHARE
         check = "unreadable_source" if blocking else "skipped_source"
         counts[check] = unreadable_count

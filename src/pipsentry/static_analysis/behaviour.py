@@ -51,6 +51,7 @@ _BASE = {
     "startup": (STARTUP_EXEC, HIGH, "each time Python starts"),
     "import": (IMPORT_EXEC, MEDIUM, "when the package is imported"),
     "module": (IMPORT_EXEC, LOW, "when this module is imported on its own"),
+    "bundled": (IMPORT_EXEC, LOW, "in a file that is not installed"),
 }
 _PLAIN = frozenset(check for check, _, _ in _BASE.values())
 _WHEN = {
@@ -60,6 +61,14 @@ _WHEN = {
 }
 MAX_FINDINGS = 400
 MAX_TRACE = 12
+MAX_DIRECT = 6
+# Copying data to memory, or making memory callable, through ctypes.
+_NATIVE_MEMORY = words(
+    """
+    memmove RtlMoveMemory RtlCopyMemory WriteProcessMemory CFUNCTYPE WINFUNCTYPE
+    NtWriteVirtualMemory CreateThread CreateRemoteThread EnumWindows QueueUserAPC
+    """
+)
 
 # Programs that only compile, or only report something about this machine.
 _BUILD_TOOLS = words(
@@ -128,6 +137,26 @@ _NAMES = {
 }
 
 
+_LAUNCHERS = re.compile(
+    r"^(?:.*[/\\])?(?:python[0-9.]*|(?:ba|z|da|k)?sh|cmd|powershell|pwsh|start|nohup|sudo|"
+    r"rundll32|regsvr32|msiexec|wscript|cscript|open|env|perl|ruby|node|java)(?:\.exe)?$"
+    r"|sys\.executable",
+    re.IGNORECASE,
+)
+
+
+def _run(argv: list[str]) -> list[str]:
+    """The arguments that name something to run, rather than something to work on."""
+    found, take = [], True
+    for part in argv:
+        if take and not part.startswith(("-", "/c", "/C", "/k")):
+            found.append(part.removeprefix("./").rstrip(";&"))
+            take = bool(_LAUNCHERS.search(part)) or part.endswith(";")
+        elif part in (";", "&&", "&", "|", "||") or part.endswith((";", "&&")):
+            take = True
+    return found
+
+
 class Rules:
     def __init__(self, flow: Flow):
         self.flow = flow
@@ -141,6 +170,8 @@ class Rules:
     def level(self, automatic: str, module: str, deferred: str) -> str:
         if self.automatic:
             return automatic
+        if self.flow.context == "bundled":
+            return LOW if module else ""
         return module if self.flow.context == "module" else deferred
 
     def report(
@@ -205,8 +236,13 @@ class Rules:
             ("secret", CREDENTIALS_TRANSFER, (HIGH, MEDIUM, "")),
             ("host", HOST_TRANSFER, (HIGH, LOW, "")),
         )
+        # An API client sends its own token, through many layers of calls. Malware
+        # that takes one does it directly.
+        direct = len(self.flow.stack) <= MAX_DIRECT
         for kind, check, levels in flows:
             severity = self.level(*levels)
+            if kind in ("secret", "host") and not direct:
+                severity = min(severity, MEDIUM, key=_RANK.get)
             if kind in taints and severity:
                 self.report(
                     check, f"{where} receives {_NAMES[kind]}", severity, frame, node
@@ -280,7 +316,7 @@ class Rules:
         ordinary = bool(each(command))
         for option in each(command):
             whole, argv = self.command(option)
-            taints.update(self.stored(whole, argv))
+            taints.update(self.stored(whole, argv if self.automatic else _run(argv)))
             if self.follow(argv, option, frame, node):
                 continue
             ordinary &= self.ordinary(whole, argv)
@@ -329,7 +365,7 @@ class Rules:
         for path, taints in self.flow.written.items():
             if len(HOLE.sub("", path)) + 3 * path.count("‹") < 3:
                 continue
-            if path in whole or any(
+            if (path in whole and self.automatic) or any(
                 part.startswith(path + "/") or posixpath.normpath(part or ".") == path
                 for part in argv
             ):
@@ -451,6 +487,8 @@ class Rules:
             )
 
     def native_call(self, name: str, values: list[Value], frame: Frame, node) -> None:
+        if name.rpartition(".")[2] not in _NATIVE_MEMORY:
+            return
         taints = self.flow.all_taints(values)
         for kind, check in (("downloaded", REMOTE_EXEC), ("decoded", DECODED_EXEC)):
             if kind in taints:

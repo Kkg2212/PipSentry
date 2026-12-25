@@ -417,3 +417,119 @@ def test_running_out_of_steps_is_a_named_gap():
     assert gap.check == "incomplete" and "demo" in gap.reason
     late = {"a/__init__.py": body, "b/__init__.py": ENV + "go()"}
     assert "environment_transfer" in {f.check for f in flow(late, steps=20_000)}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x = b'a'.decode('unicode_escape')",
+        "x = b'a'.decode('no-such-codec')",
+        "x = 'a'.encode('idna', 'nope').decode('punycode')",
+        "x = (1).to_bytes(4, 'middle')",
+        "x = 'a'.split('')",
+        "x = '{0.x[1]!z}'.format(1)",
+        "x = 'a'[::0]",
+        "x = [1, 2][5]\ny = 'a'[9]",
+        "x = {**1, 'a': 2}\ny = {[1]: 2}",
+        "x = range(1, 5, 0)\ny = range('a')",
+        "x = int('z')\ny = chr(-1)\nz = ord('ab')",
+        "a, *b = 1, 2, 3\n(c, d), e = 1, 2",
+        "def f(a, /, b, *, c=1, **k):\n    pass\nf()\nf(1, 2, 3, 4, z=1)\nf(*x, **y)",
+        "from . import a\nfrom .... import b\nfrom .x import *",
+        "del x\nglobal y\nassert x, y",
+        "match x:\n    case {'a': b, **c}:\n        pass\n    case [d, *e]:\n        pass",
+        "x: int\nclass A[T]:\n    y: T = 1\ntype B = int",
+        "async def f():\n    async with a as b:\n        yield b\n    return [x async for x in b]",
+    ],
+)
+def test_odd_code_never_stops_the_analysis(code):
+    assert not [f for f in flow(one(code)) if f.check == "incomplete"]
+
+
+def test_python_2_files_cannot_run_and_are_not_a_gap():
+    files = {"demo/__init__.py": "from . import old", "demo/old.py": "print 'x'\n"}
+    assert flow(files) == []
+    files["demo/old.py"] = "x = = 1\n"
+    assert [f.check for f in flow(files)] == ["unreadable_source"]
+
+
+# What a source archive installs
+
+
+def test_files_that_are_never_installed_are_only_context():
+    files = {
+        "setup.py": "from setuptools import setup\nsetup(packages=['demo'])",
+        "demo/__init__.py": "",
+        "docs/examples/a.py": ENV + "go()",
+        "vendor/x/__init__.py": RUN + "f()",
+    }
+    found = flow(files, wheel=False)
+    assert {(f.file, f.severity, f.context) for f in found} == {
+        ("docs/examples/a.py", "low", "bundled"),
+        ("vendor/x/__init__.py", "low", "bundled"),
+    }
+    # Once the build uses the folder, its packages are installed.
+    for setup in (
+        "from setuptools import setup\nsetup(package_dir={'': 'vendor'})",
+        "from setuptools import setup\nsetup(package_dir={'': 'ven' + 'dor'})",
+        "from setuptools import setup, find_packages\nsetup(packages=find_packages('vendor'))",
+        "from setuptools import setup\nsetup(package_dir=open('x').read())",
+    ):
+        files["setup.py"] = setup
+        assert level(files, wheel=False) != "low", setup
+    files["setup.py"] = "x = 1"
+    configured = flow(files, wheel=False, package_dirs=["vendor"])
+    assert "import" in {f.context for f in configured}
+
+
+def test_packages_nested_in_a_package_are_not_roots():
+    files = {
+        "demo/__init__.py": "",
+        "demo/tests/data/other/__init__.py": RUN + "f()",
+        "space/inner/__init__.py": "",
+    }
+    assert {f.context for f in flow(files)} == {"module"}
+    files["space/inner/__init__.py"] = RUN + "f()"
+    assert "import" in {f.context for f in flow(files)}
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        "sys.argv[-1] == 'publish'",
+        "'upload' in sys.argv",
+        "len(sys.argv) > 1 and sys.argv[1] == 'tag'",
+    ],
+)
+def test_maintainer_commands_in_setup_do_not_run_under_pip(test):
+    code = f"import sys, os\nif {test}:\n    os.system('twine upload dist/*')\n"
+    assert level({"setup.py": code}, wheel=False) == "low"
+    for argument in ("install", "bdist_wheel", "egg_info"):
+        used = f"import sys, os\nif '{argument}' in sys.argv:\n    os.system('demo')\n"
+        assert level({"setup.py": used}, wheel=False) == "medium"
+
+
+def test_a_downloaded_file_given_to_a_program_is_not_run():
+    code = (
+        "import requests, subprocess\ndef show():\n"
+        "    open('/tmp/a.img', 'wb').write(requests.get(U, 1).content)\n"
+        "    subprocess.run(['convert', '/tmp/a.img'])\n"
+    )
+    assert level(one(code)) == "low"
+    for command in (
+        "['/tmp/a.img']",
+        "['bash', '/tmp/a.img']",
+        "'chmod +x /tmp/a.img; /tmp/a.img', shell=True",
+    ):
+        assert (
+            level(one(code.replace("['convert', '/tmp/a.img']", command))) == "medium"
+        )
+
+
+def test_bundled_text_files_that_run_are_read():
+    files = {
+        "demo/__init__.py": "import os\nexec(open(os.path.join(os.path.dirname(__file__), 'a.dat')).read())",
+        "demo/a.dat": "import subprocess\nsubprocess.run(['demo'])\n",
+    }
+    [found] = flow(files)
+    assert (found.check, found.file) == ("import_execution", "demo/a.dat")

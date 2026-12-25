@@ -31,6 +31,7 @@ from pipsentry.static_analysis.patterns import (
     _parse,
     is_process,
     is_transfer,
+    python2_only,
 )
 from pipsentry.static_analysis.values import (
     DECODERS,
@@ -63,6 +64,7 @@ MAX_ITEMS = 20_000
 MAX_UNROLL = 4096
 MAX_TREE_CACHE = 48
 MAX_TAINT_NODES = 400
+MAX_VARIANTS = 24  # Runs of one function with different arguments.
 # Parsed code takes about 30 times the memory of its source.
 MAX_PARSED = 14 * 1024 * 1024
 BUNDLE = "/‹bundle›/"
@@ -283,40 +285,70 @@ class _OutOfSteps(Exception):
     pass
 
 
-def module_names(paths: Iterable[str], wheel: bool) -> tuple[dict[str, str], list[str]]:
-    """{dotted name: path}, and the modules that importing the project itself runs.
-
-    A package starts at the highest folder with an ``__init__.py``. In a source
-    archive only the project folder, ``src`` and ``lib`` are looked at for roots.
-    """
+def module_names(paths: Iterable[str]) -> dict[str, str]:
+    """{dotted name: path}. A package starts at the highest folder with __init__.py."""
     known = [p for p in paths if p.endswith((".py", ".pyw"))]
-    packages = {posixpath.dirname(p) for p in known if p.endswith("/__init__.py")}
+    packages = _packages(known)
     names: dict[str, str] = {}
-    roots: list[str] = []
     for path in sorted(known):
-        folder, _, base = path.rpartition("/")
-        stem = base.rpartition(".")[0]
-        top = folder
-        while top in packages and "/" in top and top.rpartition("/")[0] in packages:
-            top = top.rpartition("/")[0]
-        above = top.rpartition("/")[0] if top in packages else folder
+        above = _above(path, packages)
         inner = path[len(above) + 1 :] if above else path
         dotted = inner.rpartition(".")[0].replace("/", ".").removesuffix(".__init__")
         names.setdefault(path.rpartition(".")[0].replace("/", "."), path)
         names[dotted] = names.get(dotted, path) if above else path
-        if not stem.isidentifier():
-            continue
-        start = stem == "__init__" and folder == top
-        single = folder == above and folder not in packages
-        if wheel:
-            # A folder without __init__.py is a namespace. Its packages are roots.
-            if start or (single and not above):
-                roots.append(dotted)
-        elif above in ("", "src", "lib") and (
-            start or (single and _module_of_project(stem))
+    return names
+
+
+def _packages(paths: Iterable[str]) -> set[str]:
+    return {posixpath.dirname(p) for p in paths if p.endswith("/__init__.py")}
+
+
+def _above(path: str, packages: set[str]) -> str:
+    """The folder that must be on sys.path for this file to be importable."""
+    folder = posixpath.dirname(path)
+    if folder not in packages:
+        return folder
+    while folder in packages:
+        folder = posixpath.dirname(folder)
+    return folder
+
+
+def install_roots(
+    paths: Iterable[str], wheel: bool, folders: Iterable[str]
+) -> tuple[list[str], set[str]]:
+    """Paths that importing the project itself runs, and paths it never installs.
+
+    ``folders`` are the places a source archive installs packages from.
+    """
+    known = sorted(p for p in paths if p.endswith((".py", ".pyw")))
+    packages = _packages(known)
+    folders = set(folders)
+    roots, outside = [], set()
+    for path in known:
+        above = _above(path, packages)
+        # A plain folder inside a package is installed along with it.
+        holder = above
+        while holder and holder not in packages:
+            holder = posixpath.dirname(holder)
+        if holder:
+            above = _above(holder + "/__init__.py", packages)
+        folder, _, base = path.rpartition("/")
+        stem = base.rpartition(".")[0]
+        package = folder in packages
+        if not wheel and (
+            above not in folders
+            # setuptools leaves these out of a flat project.
+            or (not package and (stem in _TOOL_MODULES or not stem.isidentifier()))
         ):
-            roots.append(dotted)
-    return names, roots
+            outside.add(path)
+            continue
+        if not stem.isidentifier() or holder:
+            continue
+        # A folder without __init__.py is a namespace. Its packages are roots.
+        start = stem == "__init__" and posixpath.dirname(folder) == above
+        if start or (not package and above == folder and (not wheel or not above)):
+            roots.append(path)
+    return roots, outside
 
 
 # Files that setuptools never installs as a top-level module (its FlatLayoutModuleFinder).
@@ -326,10 +358,6 @@ _TOOL_MODULES = words(
     dodo tasks fabfile conanfile manage benchmark benchmarks exercise exercises
     """
 )
-
-
-def _module_of_project(stem: str) -> bool:
-    return stem not in _TOOL_MODULES and not stem.startswith(("_", "."))
 
 
 class Flow:
@@ -344,7 +372,12 @@ class Flow:
         steps: int = MAX_STEPS,
     ):
         self.files, self.display = files, names or {}
-        self.modules, self.roots = module_names(files, wheel)
+        self.modules = module_names(files)
+        self.wheel = wheel
+        # The shortest name is the one a program would import it by.
+        ordered = sorted(self.modules.items(), key=lambda item: -len(item[0]))
+        self.paths = {path: name for name, path in ordered}
+        self.folders = {"", "src", "lib"}  # Where packages are installed from.
         self.loaded: dict[str, Module] = {}
         self.trees: dict[str, ast.AST | None] = {}
         self.functions: list[Func] = []
@@ -358,6 +391,7 @@ class Flow:
         self.unread: set[str] = set()  # Reached, but not valid Python.
         self.rules = Rules(self)
         self.unrolled = self.parsed = 0
+        self.variants: dict[tuple[int, str], int] = {}
 
     # Positions and evidence
 
@@ -452,8 +486,10 @@ class Flow:
                 raise _OutOfSteps
             try:
                 self.trees[path] = _parse(self.files[path], path)
-            except _PARSE_ERRORS:
+            except _PARSE_ERRORS as exc:
                 self.trees[path] = None
+                if python2_only(exc):
+                    return None
                 self.unread.add(path)
                 if self.context in AUTOMATIC:
                     self.rules.reached_unread.add(path)
@@ -489,6 +525,9 @@ class Flow:
             return run()
         finally:
             self.depth -= 1
+
+    def name_of(self, path: str) -> str:
+        return self.paths.get(path, path.rpartition(".")[0].replace("/", "."))
 
     @staticmethod
     def package_of(module: Module) -> str:
@@ -740,6 +779,8 @@ class Flow:
 
     def s_If(self, node, frame):
         known = _static_test(node.test, frame.module)
+        if known is None and self.context == "install":
+            known = _pip_test(node.test)
         if known is None:
             self.ev(node.test, frame)
             self.branches([node.body, node.orelse], frame)
@@ -1377,7 +1418,7 @@ class Flow:
             return self.external(ref.name + ".__call__", args, kwargs, frame, node)
         taints = self.all_taints([target, *args, *kwargs.values()])
         label = text(target)
-        return Value(sym=hole(label + "()") if label else "", taints=taints)
+        return Value(sym=hole(label + "()") if label else "", taints=_plain(taints))
 
     def construct(self, cls: Cls, args, kwargs, frame: Frame, node) -> Value:
         self.tick(5)
@@ -1408,8 +1449,16 @@ class Flow:
         )
         if key in self.memo:
             return self.memo[key] or Value()
+        given = [*args, *kwargs.values()]
+        variants = id(func), self.context
+        self.variants[variants] = self.variants.get(variants, 0) + 1
+        if self.variants[variants] > MAX_VARIANTS:
+            # Called in many ways already. Only data of a new kind is worth another run.
+            key = (*variants, "wide", frozenset(self.all_taints(given)))
+            if key in self.memo:
+                return self.memo[key] or Value()
         if self.depth >= MAX_DEPTH:
-            return Value(taints=self.all_taints([*args, *kwargs.values()]))
+            return Value(taints=self.all_taints(given))
         self.memo[key] = None
         self.keep.append((args, kwargs))
         inner = Frame(
@@ -1531,7 +1580,7 @@ class Flow:
             return Value(
                 ref=Obj(name, taints), sym=self.label(name, args), taints=taints
             )
-        return Value(sym=self.label(name, args), taints=taints)
+        return Value(sym=self.label(name, args), taints=_plain(taints))
 
     def label(self, name: str, args: list[Value]) -> str:
         return hole(f"{name}({', '.join(text(a)[:40] for a in args[:3])})")
@@ -1640,7 +1689,8 @@ class Flow:
         if name in _RUN_METHODS:
             self.run_given(args, frame, node)
         label = text(receiver)
-        return Value(sym=hole(f"{label}.{name}()") if label else "", taints=taints)
+        sym = hole(f"{label}.{name}()") if label else ""
+        return Value(sym=sym, taints=_plain(taints))
 
     def run_given(self, args, frame: Frame, node) -> None:
         """``executor.submit(f, x)``: call the first function among the arguments."""
@@ -1905,6 +1955,19 @@ class Flow:
                 ):
                     self.rules.unresolved("code", frame, ast.Pass(lineno=number))
 
+    def install_from(self, folder: Value) -> None:
+        """Packages in this folder are installed. If unknown, any folder may be."""
+        for option in each(folder):
+            path = text(option)
+            if not path or HOLE.search(path):
+                packages = _packages(self.files)
+                self.folders |= {_above(p, packages) for p in self.files}
+                return
+            path = path.removeprefix(BUNDLE).replace("\\", "/")
+            path = posixpath.normpath(path).strip("/")
+            # package_dir can name the parent folder or the package itself.
+            self.folders |= {"" if path == "." else path, posixpath.dirname(path)}
+
     def build_hooks(self, builds: list[str]) -> None:
         """Call what a build tool calls after loading a build script.
 
@@ -1925,6 +1988,11 @@ class Flow:
                     isinstance(ref, Func) and path in builds and _BUILD_HOOK.match(name)
                 ):
                     self.run(ref, [], {}, frame, where)
+
+
+def _plain(taints: Taints) -> Taints:
+    """Without the mark for text put together from pieces, which other calls end."""
+    return {kind: where for kind, where in taints.items() if kind != "scrambled"}
 
 
 def _hashable(value: object) -> bool:
@@ -1974,6 +2042,41 @@ def _static_test(node: ast.expr, module: Module) -> bool | None:
             if isinstance(node.ops[0], ast.NotEq):
                 return not module.main
     return None
+
+
+# Commands that pip and build frontends give to setup.py.
+_PIP_COMMANDS = words(
+    """
+    egg_info dist_info editable_wheel bdist_wheel install develop build build_ext
+    build_py sdist
+    """
+)
+
+
+def _pip_test(node: ast.expr) -> bool | None:
+    """False for ``"publish" in sys.argv`` and ``sys.argv[-1] == "publish"``."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return False if any(_pip_test(v) is False for v in node.values) else None
+    if not (isinstance(node, ast.Compare) and len(node.ops) == 1):
+        return None
+    if not isinstance(node.ops[0], (ast.Eq, ast.In)):
+        return None
+    word, place = node.left, node.comparators[0]
+    if isinstance(node.ops[0], ast.Eq) and isinstance(place, ast.Constant):
+        word, place = place, word
+    if isinstance(place, ast.Subscript):
+        place = place.value
+    is_argv = (
+        isinstance(place, ast.Attribute)
+        and place.attr == "argv"
+        and isinstance(place.value, ast.Name)
+        and place.value.id == "sys"
+    )
+    command = word.value if isinstance(word, ast.Constant) else None
+    if not is_argv or not isinstance(command, str) or command in _PIP_COMMANDS:
+        return None
+    # Options such as --user can come from the user or from pip.
+    return False if command.isidentifier() else None
 
 
 def _simple(body: list[ast.stmt]) -> bool:
@@ -2299,6 +2402,29 @@ def _h_request(flow, name, args, kwargs, frame, node):
     )
 
 
+def _h_setup(flow, name, args, kwargs, frame, node):
+    """setup(package_dir={"": "python"}): where packages are installed from."""
+    folders = kwargs.get("package_dir")
+    if folders is not None or "**" in kwargs:
+        if (
+            folders is not None
+            and isinstance(folders.ref, Map)
+            and not folders.ref.rest
+        ):
+            for value in folders.ref.pairs.values():
+                flow.install_from(value)
+        else:
+            flow.install_from(Value())
+    return Value()
+
+
+def _h_find_packages(flow, name, args, kwargs, frame, node):
+    where = args[0] if args else kwargs.get("where")
+    if where is not None:
+        flow.install_from(where)
+    return Value()
+
+
 def _h_registry(flow, name, args, kwargs, frame, node):
     flow.rules.registry(name, args, frame, node)
     return Value(sym=" ".join(text(a) for a in args[:3]))
@@ -2449,6 +2575,11 @@ _HANDLERS: dict[str, Callable] = {
         )
     },
     "os.dup2": _h_dup,
+    "setuptools.setup": _h_setup,
+    "distutils.core.setup": _h_setup,
+    "setuptools.find_packages": _h_find_packages,
+    "setuptools.find_namespace_packages": _h_find_packages,
+    "setuptools.PEP420PackageFinder.find": _h_find_packages,
     "runpy.run_path": _h_run_path,
     "runpy.run_module": _h_run_path,
     "execfile": _h_run_path,
@@ -2485,10 +2616,12 @@ def analyze_program(
     wheel: bool,
     names: dict[str, str] | None = None,
     install: Iterable[str] = (),
+    package_dirs: Iterable[str] = (),
     startup: Iterable[str] = (),
     commands: Iterable[str] = (),
     scripts: Iterable[str] = (),
     roots: Iterable[str] | None = None,
+    outside: set[str] | None = None,
     steps: int = MAX_STEPS,
 ) -> list[Finding]:
     """Findings for a whole archive.
@@ -2496,20 +2629,24 @@ def analyze_program(
     ``files`` maps installed paths, such as ``demo/__init__.py`` or ``x.pth``, to
     source. ``names`` gives the path to show. ``startup`` and ``commands`` hold
     ``module:function`` entries, ``install`` build scripts besides setup.py, and
-    ``scripts`` files that run as programs.
+    ``scripts`` files that run as programs. ``package_dirs`` are folders that the
+    build configuration installs packages from. ``roots`` replaces the files that
+    count as imported in normal use. ``outside`` receives the files that a source
+    archive does not install.
     """
     flow = Flow(files, wheel=wheel, names=names, steps=steps)
-    if roots is not None:
-        flow.roots = list(roots)
+    flow.folders.update(package_dirs)
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(limit, 12_000))
     try:
-        return _analyze(flow, wheel, list(install), startup, commands, scripts)
+        return _analyze(flow, list(install), startup, commands, scripts, roots, outside)
     finally:
         sys.setrecursionlimit(limit)
 
 
-def _analyze(flow: Flow, wheel, install, startup, commands, scripts) -> list[Finding]:
+def _analyze(
+    flow: Flow, install, startup, commands, scripts, roots, outside
+) -> list[Finding]:
     files = flow.files
     jobs: list[tuple[str, str, Callable[[], object]]] = []
 
@@ -2517,7 +2654,7 @@ def _analyze(flow: Flow, wheel, install, startup, commands, scripts) -> list[Fin
         jobs.append((context, label, lambda: run(*args)))
 
     builds = [path for path in dict.fromkeys(install) if path in files]
-    if not wheel and "setup.py" in files and "setup.py" not in builds:
+    if not flow.wheel and "setup.py" in files and "setup.py" not in builds:
         builds.insert(0, "setup.py")
     for path in builds:
         job("install", path, flow.load_path, path, path.rpartition(".")[0], True)
@@ -2531,15 +2668,24 @@ def _analyze(flow: Flow, wheel, install, startup, commands, scripts) -> list[Fin
             job("startup", name, flow.load, name)
     for entry in startup:
         job("startup", entry, flow.call_entry, entry)
-    for name in flow.roots:
-        if flow.modules[name] not in builds:
-            job("import", name, flow.load, name)
-    # Roots that run unasked share most of the budget, and none can use it all up.
+    # Roots that run unasked share the budget, and none can use up more than a part.
     share = max(flow.steps // max(1, len(jobs)), flow.steps // 4, 1)
-    gaps = []
-    for context, label, run in jobs:
-        if not flow.root(context, label, share, run):
-            gaps.append(label)
+    gaps = [
+        label for kind, label, run in jobs if not flow.root(kind, label, share, run)
+    ]
+    # Running the build script showed where packages are installed from.
+    found, away = install_roots(files, flow.wheel, flow.folders)
+    away -= {*builds, *flow.loaded}
+    jobs = []
+    for path in found if roots is None else roots:
+        if path not in builds:
+            job("import", path, flow.load_path, path, flow.name_of(path))
+    share = max(flow.steps // max(1, len(jobs)), flow.steps // 4, 1)
+    gaps += [
+        label for kind, label, run in jobs if not flow.root(kind, label, share, run)
+    ]
+    if outside is not None:
+        outside |= away
     # What follows adds detail about code that waits for the user.
     flow.steps = max(flow.steps, flow.limit // 4)
     jobs = []
@@ -2548,9 +2694,10 @@ def _analyze(flow: Flow, wheel, install, startup, commands, scripts) -> list[Fin
     for path in scripts:
         job("command", path, flow.load_path, path, "__main__", True)
     relevant = {p for p, content in files.items() if _RELEVANT.search(content)}
-    for name, path in sorted(flow.modules.items()):
-        if path not in builds and path in relevant:
-            job("module", name, flow.load, name)
+    for path in sorted(relevant):
+        if path.endswith((".py", ".pyw")) and path not in builds:
+            context = "bundled" if path in away else "module"
+            job(context, path, flow.load_path, path, flow.name_of(path))
     for context, label, run in jobs:
         if flow.steps <= 0:
             break
@@ -2560,7 +2707,8 @@ def _analyze(flow: Flow, wheel, install, startup, commands, scripts) -> list[Fin
     while position < len(flow.functions) and flow.steps > 0:
         func = flow.functions[position]
         position += 1
-        if id(func.node) not in done and func.frame.module.path in relevant:
+        path = func.frame.module.path
+        if id(func.node) not in done and path in relevant and path not in away:
             done.add(id(func.node))
             owner = [Value(ref=Inst(func.owner))] if func.owner else []
             if func.kind == "staticmethod":

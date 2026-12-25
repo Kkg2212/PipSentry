@@ -232,18 +232,18 @@ def _codec(data, encoding: object = "utf-8", errors: object = "strict"):
     if name in ("zlib", "zip", "zlibcodec"):
         return _inflate(data)
     if name in _ENCODINGS and isinstance(data, bytes):
-        return data.decode(name, "replace")
+        return data.decode(_ENCODINGS[name], "replace")
     raise Unfoldable
 
 
 _ENCODINGS = {
-    "utf8",
-    "ascii",
-    "latin1",
-    "utf16",
-    "utf16le",
-    "iso88591",
-    "unicodeescape",
+    "utf8": "utf-8",
+    "ascii": "ascii",
+    "latin1": "latin-1",
+    "iso88591": "latin-1",
+    "utf16": "utf-16",
+    "utf16le": "utf-16-le",
+    "unicodeescape": "unicode_escape",
 }
 DECODERS: dict[str, Callable] = {
     "base64.b64decode": lambda d, alt=None, *_: base64.b64decode(d, alt),
@@ -377,7 +377,10 @@ def method(receiver: object, name: str, arguments: list[object]) -> object:
         raise Unfoldable
     if name == "decode" or name == "encode":
         if name == "decode" and isinstance(receiver, bytes):
-            return checked(_codec(receiver, *(arguments or ["utf-8"])))
+            try:
+                return checked(_codec(receiver, *(arguments or ["utf-8"])))
+            except _ERRORS as exc:
+                raise Unfoldable from exc
         if name == "encode" and isinstance(receiver, str):
             return checked(receiver.encode("utf-8", "replace"))
         raise Unfoldable
