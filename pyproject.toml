@@ -28,7 +28,6 @@ classifiers = [
 dependencies = [
   "packaging>=26.4,<27",
   "requests>=2.34.2,<3",
-  "pyobjc-framework-LocalAuthentication>=11,<14; sys_platform == 'darwin'",
 ]
 
 [project.urls]
@@ -37,10 +36,13 @@ Issues = "https://github.com/Kkg2212/PipSentry/issues"
 Changelog = "https://github.com/Kkg2212/PipSentry/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
+# Only for "audit --require-auth" on macOS.
+auth = ["pyobjc-framework-LocalAuthentication>=11,<14; sys_platform == 'darwin'"]
 dev = ["pytest==9.2.0", "ruff==0.17.7"]
 
 [project.scripts]
-sentry = "pipsentry.cli:main"
+# Deprecated alias, removed in the next release. Sentry's own CLI has this name.
+sentry = "pipsentry.cli:deprecated_main"
 pipsentry = "pipsentry.cli:main"
 pipsentry-pre-commit = "pipsentry.hooks:main"
 

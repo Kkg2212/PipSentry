@@ -20,9 +20,9 @@ from pipsentry.cli import inspect_packages
 from pipsentry.extract import extract_manifest, is_manifest
 from pipsentry.locks import MAX_LOCK, is_lock
 from pipsentry.models import Target, named_targets
+from pipsentry.policy import EXIT_FAILED, gate_fails, verdict
 from pipsentry.pypi_client import PyPIClient
 from pipsentry.report import render_terminal
-from pipsentry.scoring import should_fail
 
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SNAPSHOT = 20 * 1024 * 1024
@@ -127,8 +127,8 @@ def _without_lines(warning: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Exit 1 if the PR adds something high risk, a new warning, or anything we
-    couldn't fully check.
+    """Exit 1 if the PR adds anything that needs review, a new warning, or something
+    we couldn't fully check. See pipsentry.policy for the exit codes.
     """
     parser = argparse.ArgumentParser()
     parser.add_argument("base", help="Base commit")
@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         after, after_warnings = inventory(args.head)
     except (subprocess.CalledProcessError, OSError, ValueError) as exc:
         render_terminal({}, [f"Could not compare Git trees ({type(exc).__name__})"])
-        return 1
+        return EXIT_FAILED
     # Match each old warning once. Different private URLs can have identical
     # public messages, and adding a second copy should still fail review.
     known = Counter((_without_lines(w), digest) for w, digest in before_warnings)
@@ -152,8 +152,11 @@ def main(argv: list[str] | None = None) -> int:
             new_warnings.append(warning)
     reports, errors = inspect_packages(named_targets(after - before), PyPIClient())
     warnings = new_warnings + errors
+    verdicts = {name: verdict(report) for name, report in reports.items()}
+    for name, report in reports.items():
+        report["verdict"] = str(verdicts[name])
     render_terminal(reports, warnings)
-    return int(should_fail(reports, warnings, "high"))
+    return EXIT_FAILED if gate_fails(verdicts.values(), "review", warnings) else 0
 
 
 if __name__ == "__main__":

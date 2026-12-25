@@ -47,11 +47,19 @@ WEIGHTS = {
     # A stray file Python can't parse; shown, but not a gap worth failing on.
     "skipped_source": 0,
     "skipped_wheel": 0,
+    # A big module that holds only literal data. Named, but not a failure.
+    "oversized_data": 0,
     # Nothing to parse: stubs, meta-packages, compiled-only wheels.
     "no_python_code": 0,
 }
 INCOMPLETE_SIGNALS = {"incomplete", "unreadable_source", "hash_mismatch"}
-PARTIAL_SIGNALS = {"skipped_source", "skipped_wheel", "no_python_code", "linked_source"}
+PARTIAL_SIGNALS = {
+    "skipped_source",
+    "skipped_wheel",
+    "no_python_code",
+    "linked_source",
+    "oversized_data",
+}
 
 
 def score_findings(findings: list[dict]) -> dict:
@@ -85,16 +93,3 @@ def score_findings(findings: list[dict]) -> dict:
 def is_incomplete(findings: list[dict]) -> bool:
     """True if some check couldn't finish, in which case a low score means little."""
     return any(finding["check"] in INCOMPLETE_SIGNALS for finding in findings)
-
-
-def should_fail(reports: dict, warnings: list[str], threshold: str | None) -> bool:
-    """An incomplete scan always fails. Risk thresholds are optional."""
-    if warnings:
-        return True
-    for report in reports.values():
-        if is_incomplete(report["findings"]):
-            return True
-        severity = report["risk"]["severity"]
-        if threshold and (severity == "high" or severity == threshold):
-            return True
-    return False

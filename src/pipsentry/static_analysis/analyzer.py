@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import keyword
 import logging
 import lzma
 import posixpath
@@ -13,8 +14,9 @@ import tempfile
 import tomllib
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -22,6 +24,7 @@ from urllib.parse import urlparse
 from pipsentry.models import Finding
 from pipsentry.static_analysis.patterns import (
     BACKEND_ROLE,
+    DATA_ROLE,
     IMPORT_EXEC,
     INSTALL_HOOK,
     INSTALL_ROLE,
@@ -61,6 +64,8 @@ Reader = Callable[[], bytes]
 # never written to disk, so these limits bound CPU time rather than disk usage.
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_SOURCE = 2 * 1024 * 1024
+# Bigger modules are only read far enough to prove they hold data and no code.
+MAX_LARGE = 32 * 1024 * 1024
 MAX_TOTAL = 512 * 1024 * 1024
 MAX_MEMBERS = 50000
 # A signal scores once however often it appears, so a few examples are enough
@@ -262,10 +267,27 @@ def _wheel_install_path(relative: str) -> str | None:
     return None
 
 
+def _loads_at_startup(path: str, wheel: bool) -> bool:
+    """site.py reads .pth files at the top of site-packages, and nowhere below it.
+
+    A file name starting with a dot is skipped. Models saved by PyTorch also use
+    the suffix, inside packages, and are only data there.
+    """
+    relative = archive_relative(path)
+    if wheel:
+        relative = _wheel_install_path(relative)
+    else:
+        relative = relative.removeprefix("src/")
+        for folder in ("site-packages/", "dist-packages/"):
+            if folder in relative:
+                relative = relative.rsplit(folder, 1)[1]
+    return bool(relative) and "/" not in relative and not relative.startswith(".")
+
+
 def _role(path: str, wheel: bool, scripts: BuildScripts) -> str:
     """What a normalized member path does once the archive is built or installed."""
     if path.lower().endswith(".pth"):
-        return PTH_ROLE
+        return PTH_ROLE if _loads_at_startup(path, wheel) else DATA_ROLE
     relative = archive_relative(path).lower()
     if wheel:
         installed = _wheel_install_path(relative)
@@ -333,7 +355,12 @@ def _tar_scripts(path: Path) -> BuildScripts:
     return NO_SCRIPTS
 
 
-def analyze_tar(path: Path) -> list[Finding]:
+def _call(name: str, analyse: Callable[[], Iterable[Finding]]) -> list[Finding]:
+    """How files are analysed outside the worker process: directly."""
+    return list(analyse())
+
+
+def analyze_tar(path: Path, *, guard=_call) -> list[Finding]:
     """Inspect the .py and .pth files of a .tar.gz without extracting it."""
     try:
         scripts = _tar_scripts(path)
@@ -342,7 +369,7 @@ def analyze_tar(path: Path) -> list[Finding]:
             # "r|" is streaming mode: members are read in order and the
             # decompressed archive is never held in memory as a whole.
             with tarfile.open(fileobj=stream, mode="r|") as archive:
-                return _inspect_files(_tar_files(archive), scripts=scripts)
+                return _inspect_files(_tar_files(archive), scripts=scripts, guard=guard)
     except _LimitExceeded as exc:
         return [Finding("incomplete", str(exc))]
     except (
@@ -361,7 +388,7 @@ def analyze_tar(path: Path) -> list[Finding]:
         ]
 
 
-def analyze_wheel(path: Path, label: str = "") -> list[Finding]:
+def analyze_wheel(path: Path, label: str = "", *, guard=_call) -> list[Finding]:
     """Inspect the .py and .pth files of a wheel (a zip file) without extracting it.
 
     Wheel paths don't include the version, so ``label`` (the wheel's file name)
@@ -372,7 +399,10 @@ def analyze_wheel(path: Path, label: str = "") -> list[Finding]:
         with zipfile.ZipFile(path) as archive:
             scripts = NO_SCRIPTS if label else _zip_scripts(archive)
             return _inspect_files(
-                _zip_files(archive, label), wheel=bool(label), scripts=scripts
+                _zip_files(archive, label),
+                wheel=bool(label),
+                scripts=scripts,
+                guard=guard,
             )
     except _LimitExceeded as exc:
         return [Finding("incomplete", str(exc))]
@@ -416,12 +446,12 @@ def _tar_files(archive: tarfile.TarFile) -> Iterator[tuple[str, int, Reader | _L
             yield member.name, 0, _Link(member.linkname, member.islnk())
         elif member.isfile():
 
-            def read(member: tarfile.TarInfo = member) -> bytes:
+            def read(limit: int = MAX_SOURCE + 1, member=member) -> bytes:
                 stream = archive.extractfile(member)
                 if stream is None:
                     return b""
                 with stream:
-                    return stream.read(MAX_SOURCE + 1)
+                    return stream.read(limit)
 
             yield member.name, member.size, read
 
@@ -442,11 +472,44 @@ def _zip_files(
             continue
 
         # The size in the zip header can lie, so reading is capped as well.
-        def read(entry: zipfile.ZipInfo = entry) -> bytes:
+        def read(limit: int = MAX_SOURCE + 1, entry=entry) -> bytes:
             with archive.open(entry) as stream:
-                return stream.read(MAX_SOURCE + 1)
+                return stream.read(limit)
 
         yield prefix + entry.filename, entry.file_size, read
+
+
+# The whole grammar of a generated table: literals, containers and assignments. There
+# is no way to call, import, subscript or define anything with these tokens.
+_DATA_TOKENS = re.compile(
+    rb"""(?:
+        [\s;]++ | \#[^\n]*+
+      | (?:[rRuUbB]|[bB][rR]|[rR][bB])?+
+        (?: \"\"\"(?:[^"\\]|\\.|"(?!""))*+\"\"\"
+          | '''(?:[^'\\]|\\.|'(?!''))*+'''
+          | "(?:[^"\\\n]|\\.)*+" | '(?:[^'\\\n]|\\.)*+' )
+        (?!\s*+[(.\[]) (?!\s*+\\)
+      | (?:\d|\.\d)[\w.]*+(?:(?<=[eE])[+-]\d++)?+
+      | (?:True|False|None)\b(?!\s*+[(.\[\\])
+      | (?!(?:%s)\b)[A-Za-z_]\w*+(?=\s*+(?:=(?!=)|:[^=]|,|\)|\]))
+      | [\])}](?!\s*+[(.\[\\]) | [\[({,:=+\-]
+    )*+"""
+    % b"|".join(k.encode() for k in keyword.kwlist),
+    re.VERBOSE | re.DOTALL,
+)
+
+
+def _large_module(content: bytes, name: str) -> Iterator[Finding]:
+    """Name an oversized module that is provably only data. Anything else is a gap."""
+    if 0 < len(content) <= MAX_LARGE and _DATA_TOKENS.fullmatch(content):
+        yield Finding(
+            "oversized_data",
+            f"{len(content) / 2**20:.1f} MiB module holds only literal data and no "
+            "code. Its values were not inspected.",
+            name,
+        )
+    else:
+        yield Finding("incomplete", "Source size limit exceeded.", name)
 
 
 def _link_target(path: str, link: _Link) -> str | None:
@@ -465,6 +528,7 @@ def _inspect_files(
     *,
     wheel: bool = False,
     scripts: BuildScripts = NO_SCRIPTS,
+    guard=_call,
 ) -> list[Finding]:
     """Consume results as a stream. Cap every category, including parse errors.
 
@@ -516,9 +580,21 @@ def _inspect_files(
                 else:
                     raise _LimitExceeded("Archive contains too many source links.")
                 continue
-            content = b"" if size > MAX_SOURCE else read()
-            if size > MAX_SOURCE or len(content) > MAX_SOURCE:
-                keep(Finding("incomplete", "Source size limit exceeded.", name))
+            role = _role(path, wheel, scripts)
+            if role == DATA_ROLE:
+                continue
+            large = size > MAX_SOURCE
+            content = b"" if large else read()
+            if large or len(content) > MAX_SOURCE:
+                content = b""
+                if role != PTH_ROLE and size <= MAX_LARGE:
+                    content = read(MAX_LARGE + 1)
+                    total += len(content)
+                    if total > MAX_TOTAL:
+                        raise _TooLarge()
+                sources += role != PTH_ROLE
+                for finding in guard(name, partial(_large_module, content, name)):
+                    keep(finding)
                 continue
             total += len(content)
             if total > MAX_TOTAL:
@@ -527,16 +603,15 @@ def _inspect_files(
                 for finding in _build_findings(content, name):
                     keep(finding)
                 continue
-            role = _role(path, wheel, scripts)
             if role == PTH_ROLE:
-                for finding in _pth_findings(content, name):
+                for finding in guard(name, partial(_pth_findings, content, name)):
                     if finding.check == "unreadable_source":
                         finding = replace(finding, check="incomplete")
                     keep(finding)
                 continue
             sources += 1
             inspected.add(path)
-            for finding in _source_findings(content, name, role):
+            for finding in guard(name, partial(_source_findings, content, name, role)):
                 if finding.check == "unreadable_source":
                     counts["unreadable_source"] = counts.get("unreadable_source", 0) + 1
                     blocking |= role in (INSTALL_ROLE, BACKEND_ROLE, STARTUP_ROLE)

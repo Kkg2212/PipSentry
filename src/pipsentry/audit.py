@@ -1,5 +1,6 @@
 """Read-only local project audit. No registry client or cache. Reports are opt-in."""
 
+import contextlib
 import json
 import os
 import re
@@ -24,6 +25,8 @@ from pipsentry.extract import (
     is_manifest,
     map_imports_to_packages,
 )
+from pipsentry.gitignore import IgnoreRules, tracked_files
+from pipsentry.policy import EXIT_AUTH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, THRESHOLDS
 from pipsentry.report import json_output, render_audit
 from pipsentry.scoring import INCOMPLETE_SIGNALS, PARTIAL_SIGNALS, score_findings
 from pipsentry.static_analysis.analyzer import (
@@ -34,10 +37,11 @@ from pipsentry.static_analysis.analyzer import (
     analyze_local,
     build_scripts,
 )
-from pipsentry.static_analysis.patterns import SHELL_DOWNLOAD_COMMAND
+from pipsentry.static_analysis.patterns import DATA_ROLE, SHELL_DOWNLOAD_COMMAND
 from pipsentry.static_analysis.worker import inspect_sources
 
 MAX_ENTRIES = 100_000
+MAX_INDEX = 64 * 1024 * 1024
 MAX_BATCH = 8 * 1024 * 1024
 MAX_BATCH_FILES = 128
 MAX_ALERTS = 20_000
@@ -130,13 +134,21 @@ def _read(path: Path, info: os.stat_result, size: int) -> bytes:
 @dataclass
 class _Audit:
     root: Path
+    include_ignored: bool = False
     findings: list[dict] = field(default_factory=list)
     counts: Counter = field(default_factory=Counter)
     batch: bytearray = field(default_factory=bytearray)
     pending: list[str] = field(default_factory=list)
     typos: TyposquatCheck = field(default_factory=TyposquatCheck)
     seen: set = field(default_factory=set)
-    local: set = field(default_factory=set)
+    # Importable names in each folder, to recognize the project's own modules.
+    modules: dict = field(default_factory=dict)
+    imports: list = field(default_factory=list)
+    links: list = field(default_factory=list)
+    skipped: set = field(default_factory=set)
+    rules: IgnoreRules = field(default_factory=IgnoreRules)
+    # Committed paths and their folders. None: not a repository we can read.
+    tracked: set | None = None
     pins: dict = field(default_factory=dict)
     archives: list = field(default_factory=list)
 
@@ -168,18 +180,8 @@ class _Audit:
         grouped = {}
         for item in items:
             if item.check == "import_name":
-                for package in map_imports_to_packages({item.reason}, self.local):
-                    try:
-                        hits = self.typos.run(package)
-                    except InvalidName:
-                        continue
-                    for hit in hits:
-                        self.flag(
-                            item.file,
-                            hit.check,
-                            f"Import {item.reason} — {hit.reason}",
-                            line=item.line,
-                        )
+                # Judged after the walk, when every local module is known.
+                self.imports.append((item.reason, item.file or "", item.line))
                 continue
             path = item.file or "."
             if archive:
@@ -202,6 +204,96 @@ class _Audit:
                     item.line,
                     gap=item.check in GAPS,
                 )
+
+    def first_party(self, module, path):
+        """A module beside the importing file, or in a folder above it or its src."""
+        folder = path
+        while folder:
+            folder = folder.rpartition("/")[0]
+            for place in (folder, f"{folder}/src".lstrip("/")):
+                if module in self.modules.get(place, ()):
+                    return True
+        return False
+
+    def check_imports(self):
+        for module, path, line in self.imports:
+            if self.first_party(module, path):
+                continue
+            for package in map_imports_to_packages({module}, set()):
+                try:
+                    hits = self.typos.run(package)
+                except InvalidName:
+                    continue
+                for hit in hits:
+                    reason = f"Import {module} — {hit.reason}"
+                    self.flag(path, hit.check, reason, line=line)
+
+    def check_links(self):
+        """A link within the audited files is covered by its target."""
+        for name, path in self.links:
+            try:
+                target = path.resolve()
+                if target == path or not target.is_relative_to(self.root):
+                    raise ValueError
+                relative = target.relative_to(self.root).as_posix()
+                target.lstat()
+            except FileNotFoundError:
+                self.flag(name, "link", "Link to a missing path in this folder.", "low")
+                continue
+            except (OSError, RuntimeError, ValueError):
+                self.skip(name, "Link leaves the audited folder. Target not followed.")
+                continue
+            parts = relative.split("/")
+            above = ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+            if self.skipped.intersection(above):
+                self.skip(name, "Link to a path this audit left out.")
+            else:
+                self.flag(
+                    name, "link", f"Link to {relative}, which is audited there.", "low"
+                )
+
+    def exclude(self, name, reason):
+        self.skipped.add(name)
+        self.counts["excluded"] += 1
+        self.flag(name, "excluded", reason, "low")
+
+    def excluded(self, entry, name, is_folder):
+        """Why this path is left out, or None to audit it. Committed files stay in."""
+        if self.include_ignored or (self.tracked and name in self.tracked):
+            return None
+        if is_folder:
+            if entry.name == "node_modules":
+                return "Installed JavaScript packages. Not part of this project."
+            if entry.name == ".venv" or os.path.lexists(
+                os.path.join(entry.path, "pyvenv.cfg")
+            ):
+                return "Virtual environment. Check it with pipsentry env."
+        if self.tracked is not None and self.rules.ignored(name, is_folder):
+            return "Ignored by .gitignore and not committed."
+        return None
+
+    def read_repository(self):
+        """Learn which files are committed. Without an index, nothing is ignored."""
+        git = self.root / ".git"
+        try:
+            info = (git / "index").lstat()
+            if is_link(git.lstat()) or is_link(info) or info.st_size > MAX_INDEX:
+                return
+            names = tracked_files(_read(git / "index", info, MAX_INDEX))
+        except FileNotFoundError:
+            # A repository without a first "git add" has no index file.
+            if not (git / "HEAD").is_file():
+                return
+            names = set()
+        except OSError:
+            return
+        if names is not None:
+            self.tracked = set(names)
+            for name in names:
+                while name := name.rpartition("/")[0]:
+                    if name in self.tracked:
+                        break
+                    self.tracked.add(name)
 
     def flush(self):
         if not self.pending:
@@ -374,6 +466,8 @@ class _Audit:
             role = _role(
                 "project/" + path.relative_to(project).as_posix(), False, scripts
             )
+            if role == DATA_ROLE:
+                return
             if path.name.lower() in {
                 "setup.py",
                 "sitecustomize.py",
@@ -410,6 +504,7 @@ class _Audit:
                     break
 
     def walk(self):
+        self.read_repository()
         stack = [(self.root, NO_SCRIPTS, self.root, self.root.lstat())]
         remaining = MAX_ENTRIES
         while stack:
@@ -435,13 +530,13 @@ class _Audit:
                 self.skip(rel, "Cannot list directory.")
                 continue
             self.counts["directories"] += 1
-            if folder in (self.root, self.root / "src"):
-                self.local.update(
-                    Path(e.name).stem
-                    for e in entries
-                    if not e.is_symlink()
-                    and (e.name.endswith(".py") or e.name.isidentifier())
-                )
+            here = "" if rel == "." else rel
+            self.modules[here] = {
+                Path(e.name).stem
+                for e in entries
+                if not e.is_symlink()
+                and (e.name.endswith((".py", ".pyd", ".so")) or e.name.isidentifier())
+            }
             for entry in entries:
                 if entry.name == "pyproject.toml":
                     project, scripts = folder, NO_SCRIPTS
@@ -457,7 +552,12 @@ class _Audit:
                             )
                     except OSError:
                         pass  # Ordinary file inspection below records the error.
-                    break
+                elif entry.name == ".gitignore" and self.tracked is not None:
+                    with contextlib.suppress(OSError):
+                        info = _entry_stat(entry)
+                        if stat.S_ISREG(info.st_mode) and not is_link(info):
+                            text = _read(Path(entry.path), info, MAX_SOURCE)
+                            self.rules.add(here, text.decode("utf-8", "replace"))
             for entry in entries:
                 path = Path(entry.path)
                 name = path.relative_to(self.root).as_posix()
@@ -471,7 +571,11 @@ class _Audit:
                             "high",
                         )
                     if is_link(info):
-                        self.skip(name, "Link or reparse point. Target not followed.")
+                        self.links.append((name, path))
+                        continue
+                    reason = self.excluded(entry, name, stat.S_ISDIR(info.st_mode))
+                    if reason:
+                        self.exclude(name, reason)
                         continue
                     if (
                         os.name != "nt"
@@ -495,11 +599,8 @@ class _Audit:
                                 "Files placed here may run automatically.",
                             )
                         if path.name == "objects" and path.parent.name == ".git":
-                            self.flag(
-                                name,
-                                "excluded",
-                                "Git history is outside the working tree audit.",
-                                "low",
+                            self.exclude(
+                                name, "Git history is outside the working tree audit."
                             )
                         else:
                             stack.append((path, scripts, project, info))
@@ -523,6 +624,8 @@ class _Audit:
     def report(self):
         self.walk()
         self.flush()
+        self.check_imports()
+        self.check_links()
         self.cross_check()
         self.findings.sort(
             key=lambda f: (
@@ -544,6 +647,7 @@ class _Audit:
                 "scripts",
                 "gaps",
                 "omitted",
+                "excluded",
             )
         }
         counts.update({level: levels[level] for level in ("high", "medium", "low")})
@@ -566,16 +670,21 @@ def run(
     *,
     details: bool = False,
     html: Path | None = None,
-    fail_on: str = "high",
+    fail_on: str = "block",
+    require_auth: bool = False,
+    include_ignored: bool = False,
 ) -> int:
-    from pipsentry.auth import authorize
+    if require_auth:
+        from pipsentry import auth
 
-    if not authorize():
-        print(
-            "PipSentry could not verify your identity. Audit cancelled.",
-            file=sys.stderr,
-        )
-        return 3
+        if not auth.authorize():
+            print(
+                "PipSentry could not verify your identity, which --require-auth asks "
+                f"for. Audit cancelled.\n{auth.requirements()}\n"
+                "Leave out --require-auth to audit without this check.",
+                file=sys.stderr,
+            )
+            return EXIT_AUTH
     try:
         if (
             str(path).startswith(("//", "\\\\"))
@@ -586,12 +695,12 @@ def run(
         root = path.resolve(strict=True)
     except (OSError, ValueError, RuntimeError):
         print("Choose an existing local directory, not a link.", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
     try:
-        report = _Audit(root).report()
+        report = _Audit(root, include_ignored).report()
     except OSError:
         print("Could not access the audit directory.", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
     s = report["summary"]
     if as_json:
         json_output(report)
@@ -607,13 +716,8 @@ def run(
                 "Could not create report. Choose a new writable local .html file.",
                 file=sys.stderr,
             )
-            return 2
+            return EXIT_USAGE
         print("HTML report saved.", file=sys.stderr)
-    return int(
-        bool(
-            s["high"]
-            or s["gaps"]
-            or s["omitted"]
-            or (fail_on == "medium" and s["medium"])
-        )
-    )
+    review = THRESHOLDS[fail_on] == "review" and s["medium"]
+    failed = s["high"] or s["gaps"] or s["omitted"] or review
+    return EXIT_FAILED if failed else EXIT_OK

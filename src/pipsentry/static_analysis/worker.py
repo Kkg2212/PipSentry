@@ -1,4 +1,9 @@
-"""Keep parser crashes and resource overruns out of the parent CLI process."""
+"""Keep parser crashes and resource overruns out of the parent CLI process.
+
+The child prints one JSON line when it starts a file and one with that file's
+findings. If it dies, the last file it started is to blame: the parent starts a new
+child that skips it, and reports that file as a gap. Evidence from other files stays.
+"""
 
 from __future__ import annotations
 
@@ -6,16 +11,24 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict
+import threading
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pipsentry.models import Finding
 
-WALL_SECONDS = 90
-CPU_SECONDS = 60
+WALL_SECONDS = 180  # One archive, including restarts.
+CPU_SECONDS = 150
+FILE_SECONDS = 25
+MAX_RESTARTS = 5
 ADDRESS_SPACE = 768 * 1024 * 1024
+SCRIPT = Path(__file__).resolve()
+FILE_GAP = "Parser crashed or exceeded its limits on this file."
+# Parsing is CPU-bound, so more children than processors only adds memory use.
+_slots = threading.BoundedSemaphore(max(2, min(8, os.cpu_count() or 2)))
 
 
 def _environment() -> dict[str, str]:
@@ -33,56 +46,82 @@ def inspect_sources(batch: bytes) -> list[Finding]:
     return _run("--sources", "Python source batch", batch)
 
 
+class _Progress:
+    """What a child reported before it stopped, for whatever reason."""
+
+    def __init__(self, output: bytes | None):
+        self.current: tuple[int, str] | None = None
+        self.findings: list[dict] = []
+        self.result: list[dict] | None = None
+        for line in (output or b"").splitlines():
+            try:
+                kind, value = json.loads(line)
+            except (ValueError, TypeError, RecursionError):
+                break  # The line it was writing when it died.
+            if kind == "start":
+                self.current = (value[0], value[1])
+            elif kind == "file":
+                self.findings += value
+                self.current = None
+            elif kind == "done":
+                self.result = value
+
+
 def _run(target: str, label: str, batch: bytes | None = None) -> list[Finding]:
     """Launch a clean interpreter without user site packages or PYTHONPATH."""
     from pipsentry.models import Finding
 
-    command = [
-        sys.executable,
-        "-I",
-        "-S",
-        "-B",
-        str(Path(__file__).resolve()),
-        target,
-        label,
+    skipped: dict[int, str] = {}
+    deadline = time.monotonic() + WALL_SECONDS
+    progress = _Progress(None)
+    problem = "Parser failed or exceeded resource limits."
+    with _slots:
+        while True:
+            command = [
+                *(sys.executable, "-I", "-S", "-B", str(SCRIPT)),
+                *(target, label, str(FILE_SECONDS)),
+                ",".join(map(str, sorted(skipped))),
+            ]
+            try:
+                completed = subprocess.run(
+                    command,
+                    input=batch,
+                    stdin=subprocess.DEVNULL if batch is None else None,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                    timeout=max(1, deadline - time.monotonic()),
+                    env=_environment(),
+                )
+                progress = _Progress(completed.stdout)
+                if progress.result is not None:
+                    return [Finding(**item) for item in progress.result]
+                break
+            except subprocess.TimeoutExpired as exc:
+                progress = _Progress(exc.stdout)
+                problem = f"Analysis timed out after {WALL_SECONDS} seconds."
+                break
+            except subprocess.CalledProcessError as exc:
+                progress = _Progress(exc.stdout)
+                if progress.current is None or len(skipped) >= MAX_RESTARTS:
+                    if len(skipped) >= MAX_RESTARTS:
+                        problem = (
+                            f"Analysis stopped after {MAX_RESTARTS + 1} files broke "
+                            "the parser. Later files were not inspected."
+                        )
+                    break
+                skipped[progress.current[0]] = progress.current[1]
+            except (OSError, TypeError, ValueError, RecursionError):
+                break
+    # No complete run. Report what was seen, and every known gap.
+    known = {item.get("file") for item in progress.findings}
+    gaps = [
+        Finding("incomplete", FILE_GAP, name)
+        for name in skipped.values()
+        if name not in known
     ]
-    try:
-        completed = subprocess.run(
-            command,
-            input=batch,
-            stdin=subprocess.DEVNULL if batch is None else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=True,
-            timeout=WALL_SECONDS,
-            env=_environment(),
-        )
-        payload = json.loads(completed.stdout)
-        if not isinstance(payload, list):
-            raise TypeError
-        return [Finding(**item) for item in payload]
-    except subprocess.TimeoutExpired:
-        return [
-            Finding(
-                "incomplete",
-                f"Analysis timed out after {WALL_SECONDS} seconds.",
-                label,
-            )
-        ]
-    except (
-        subprocess.CalledProcessError,
-        OSError,
-        TypeError,
-        ValueError,
-        RecursionError,
-    ):
-        return [
-            Finding(
-                "incomplete",
-                "Parser failed or exceeded resource limits.",
-                label,
-            )
-        ]
+    found = [Finding(**item) for item in progress.findings]
+    return [*found, *gaps, Finding("incomplete", problem, label)]
 
 
 def _limits() -> None:
@@ -120,10 +159,44 @@ def _load_package() -> None:
     spec.loader.exec_module(module)
 
 
-def _source_batch():
-    from dataclasses import replace
+class Guard:
+    """Runs one file at a time under a deadline that also stops C code."""
 
-    from pipsentry.models import Finding
+    def __init__(self, seconds: float, skip: frozenset[int]):
+        self.seconds, self.skip, self.index = seconds, skip, 0
+        self._null = open(os.devnull, "w")  # noqa: SIM115 -- open until exit
+
+    @staticmethod
+    def send(kind: str, value: object) -> None:
+        sys.stdout.write(json.dumps([kind, value]) + "\n")
+        sys.stdout.flush()
+
+    def __call__(
+        self, name: str, analyse: Callable[[], Iterable[Finding]]
+    ) -> list[Finding]:
+        import faulthandler
+        from dataclasses import asdict
+
+        from pipsentry.models import Finding
+
+        self.index += 1
+        if self.index in self.skip:
+            found = [Finding("incomplete", FILE_GAP, name)]
+        else:
+            self.send("start", [self.index, name])
+            # A C thread enforces this, so a parser that never returns still stops.
+            faulthandler.dump_traceback_later(self.seconds, exit=True, file=self._null)
+            try:
+                found = list(analyse())
+            except MemoryError:
+                found = [Finding("incomplete", FILE_GAP, name)]
+            finally:
+                faulthandler.cancel_dump_traceback_later()
+        self.send("file", [asdict(item) for item in found[:200]])
+        return found
+
+
+def _source_batch(guard: Guard):
     from pipsentry.static_analysis.patterns import (
         PTH_ROLE,
         _pth_findings,
@@ -137,42 +210,59 @@ def _source_batch():
         if len(source) != size:
             raise EOFError
         imports = {}
-        items = (
-            _pth_findings(source, name)
-            if role == PTH_ROLE
-            else _source_findings(source, name, role, imports=imports)
-        )
-        # One representative location per reason per file. Never return code.
-        seen = set()
-        for item in items:
-            key = item.check, item.reason
-            if key not in seen:
-                seen.add(key)
-                yield replace(item, snippet=None)
-        if len(imports) > 512:
-            yield Finding("incomplete", "Import name limit reached.", name)
-        for module, line in imports.items():
-            if (
-                module not in sys.stdlib_module_names
-                and module.isascii()
-                and len(module) <= 150
-            ):
-                yield Finding("import_name", module, name, line)
+
+        def analyse(source=source, name=name, role=role, imports=imports):
+            if role == PTH_ROLE:
+                return _pth_findings(source, name)
+            return _source_findings(source, name, role, imports=imports)
+
+        yield from _batch_results(guard(name, analyse), name, imports)
 
 
-if __name__ == "__main__":
+def _batch_results(items, name, imports):
+    from dataclasses import replace
+
+    from pipsentry.models import Finding
+
+    # One representative location per reason per file. Never return code.
+    seen = set()
+    for item in items:
+        key = item.check, item.reason
+        if key not in seen:
+            seen.add(key)
+            yield replace(item, snippet=None)
+    if len(imports) > 512:
+        yield Finding("incomplete", "Import name limit reached.", name)
+    for module, line in imports.items():
+        if (
+            module not in sys.stdlib_module_names
+            and module.isascii()
+            and len(module) <= 150
+        ):
+            yield Finding("import_name", module, name, line)
+
+
+def main() -> None:
+    from dataclasses import asdict
+
     _limits()
     _load_package()
     from pipsentry.static_analysis.analyzer import analyze_tar, analyze_wheel
 
-    archive = Path(sys.argv[1])
-    name = sys.argv[2]
-    if sys.argv[1] == "--sources":
-        findings = _source_batch()
+    target, name = sys.argv[1:3]
+    seconds, skipped = sys.argv[3:5] or (FILE_SECONDS, "")
+    skip = frozenset(map(int, filter(None, skipped.split(","))))
+    guard = Guard(float(seconds), skip)
+    if target == "--sources":
+        findings = _source_batch(guard)
     elif name.lower().endswith(".whl"):
-        findings = analyze_wheel(archive, name)
+        findings = analyze_wheel(Path(target), name, guard=guard)
     elif name.lower().endswith(".zip"):
-        findings = analyze_wheel(archive)
+        findings = analyze_wheel(Path(target), guard=guard)
     else:
-        findings = analyze_tar(archive)
-    json.dump([asdict(f) for f in findings], sys.stdout)
+        findings = analyze_tar(Path(target), guard=guard)
+    guard.send("done", [asdict(f) for f in findings])
+
+
+if __name__ == "__main__":
+    main()

@@ -218,7 +218,7 @@ def test_worker_never_loads_modules_installed_beside_it(tmp_path):
         check=True,
         env=worker._environment(),
     )
-    assert result.stdout == b"[]"
+    assert result.stdout.splitlines()[-1] == b'["done", []]'
     assert not marker.exists()
 
 

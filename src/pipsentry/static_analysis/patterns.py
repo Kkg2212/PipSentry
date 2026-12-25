@@ -30,6 +30,7 @@ BACKEND_ROLE = "backend"  # an in-tree PEP 517 backend, imported to run the buil
 STARTUP_ROLE = "startup"  # sitecustomize.py and usercustomize.py in site-packages
 PTH_ROLE = "pth"  # an executable line of a .pth file
 MODULE_ROLE = "module"
+DATA_ROLE = "data"  # never run by Python, such as a .pth file inside a package
 # Build scripts at the top of a source archive that run without being imported.
 # pdm-backend runs pdm_build.py whenever it exists; others are declared in
 # pyproject.toml and passed in by the archive reader.
@@ -336,10 +337,23 @@ def is_process(name: str) -> bool:
     return name in PROCESS_CALLS or name.startswith(PROCESS_PREFIXES)
 
 
-def _string_reasons(text: str) -> list[tuple[str, str]]:
-    """Check a string literal for credential paths, encoded blobs and shell downloads."""
+# Syntax that a Windows path cannot contain but a regular expression often does:
+# \\Z or \\d at the end of a word, a repeated group or class, |, (?, or a leading ^.
+_REGEX_SYNTAX = re.compile(
+    r"\\[AbBdDsSwWZz](?![A-Za-z0-9_])|[\])][*+?{]|\||\(\?|^\^|(?<!\\)\.[*+]"
+)
+
+
+def _string_reasons(text: str, pattern: bool = False) -> list[tuple[str, str]]:
+    """Check a string literal for credential paths, encoded blobs and shell downloads.
+
+    ``pattern`` is true for a string passed to ``re``. In a regular expression a
+    backslash escapes the next character, so ``\\.aws`` is not a folder name.
+    """
     reasons = []
     value = text.lower().replace("\\", "/")
+    if len(text) <= 4096 and (pattern or _REGEX_SYNTAX.search(text)):
+        value = "" if pattern else text.lower().replace("\\", "")
     parts = value.split("/")
     if not CREDENTIAL_PARTS.isdisjoint(parts) or any(
         s in value for s in SENSITIVE_SUBSTRINGS
@@ -702,6 +716,7 @@ def _source_findings(
         return found
 
     seen_identifiers = set()
+    expressions: set[int] = set()
     if role == STARTUP_ROLE and depth == 0:
         yield Finding(INSTALL_HOOK, "Python startup customization module", filename, 1)
     for node in nodes:
@@ -710,6 +725,11 @@ def _source_findings(
         if isinstance(node, ast.Call):
             name = names[id(node)]
             literal = literal_findings(node, name)
+            if name.startswith(("re.", "regex.")) and node.args:
+                # Calls are visited before their arguments.
+                expressions.update(
+                    id(p) for p in islice(ast.walk(node.args[0]), MAX_CALL_NODES)
+                )
             network = name.startswith(NETWORK_PREFIXES) or is_transfer(name)
             if startup and (
                 (name in {"exec", "eval"} and literal is None)
@@ -794,7 +814,7 @@ def _source_findings(
             text = node.value
             if isinstance(text, bytes):
                 text = text.decode("latin-1")
-            for kind, reason in _string_reasons(text):
+            for kind, reason in _string_reasons(text, id(node) in expressions):
                 # A download-and-run command is decisive where it runs unasked.
                 if kind == SHELL_DOWNLOAD and (install or startup):
                     kind = REMOTE_EXEC
@@ -831,6 +851,8 @@ def _pth_findings(content: bytes, filename: str) -> Iterator[Finding]:
     ) as lines:
         call_lines = 0
         for number, line in enumerate(lines, 1):
+            # Python 3.15 strips each line first, so an indented import also runs.
+            line = line.strip()
             if line.startswith(("import ", "import\t")):
                 yield Finding(
                     INSTALL_HOOK,

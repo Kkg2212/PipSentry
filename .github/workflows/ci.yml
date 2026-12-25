@@ -19,8 +19,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install ".[dev]"
-      - run: sentry audit --help
-      - run: sentry check requests six --offline
+      - run: pipsentry audit --help
+      - run: pipsentry check requests six --offline
       - run: pipsentry --version
       - run: python -m pytest -W error
       - run: python scripts/evaluate.py

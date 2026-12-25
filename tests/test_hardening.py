@@ -139,7 +139,7 @@ def test_oversized_members_are_also_capped(monkeypatch):
         (
             f"pkg/f{i}.py",
             analyzer.MAX_SOURCE + 1,
-            lambda: pytest.fail("oversize file read"),
+            lambda limit=None: b"import os",
         )
         for i in range(1000)
     )

@@ -193,7 +193,7 @@ def test_html_does_not_render_archive_markup(tmp_path):
 def test_no_html_on_denial(tmp_path, monkeypatch):
     report = tmp_path / "report.html"
     monkeypatch.setattr(auth, "authorize", lambda: False)
-    assert main(["audit", str(tmp_path), "--html", str(report)]) == 3
+    assert main(["audit", str(tmp_path), "--html", str(report), "--require-auth"]) == 3
     assert not report.exists()
 
 

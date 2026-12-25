@@ -45,10 +45,12 @@ def test_scan_requirements_json(tmp_path, capsys, monkeypatch):
                 "findings": [],
                 "risk": {"score": 0, "severity": "low", "contributions": []},
                 "declared_at": f"{path.resolve()}:{line}",
+                "verdict": "PASS",
             }
             for p, line in (("PyYAML", 2), ("requests", 1))
         },
         "warnings": [],
+        "verdict": "PASS",
         "source_checked": True,
         "mode": "full",
     }
@@ -322,7 +324,7 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit) as stop:
         main(["--version"])
     assert stop.value.code == 0
-    assert capsys.readouterr().out.strip() == f"sentry {__version__}"
+    assert capsys.readouterr().out.strip() == f"pipsentry {__version__}"
 
 
 def test_offline_is_name_only_and_never_opens_registry(monkeypatch, capsys):

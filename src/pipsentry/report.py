@@ -54,7 +54,8 @@ _AUDIT_LABELS = {
     "credential_folder": "Credential storage folders",
     "dynamic_exec": "Dynamic code execution",
     "env_access": "Environment variable access",
-    "excluded": "Git history excluded",
+    "excluded": "Folders and files left out",
+    "link": "Links to files in this folder",
     "import_execution": "Code execution on import",
     "incomplete": "Incomplete checks",
     "in_tree_backend": "Local build backends",
@@ -75,7 +76,7 @@ def _audit_label(item: dict) -> str:
     check = item["check"]
     if check == "incomplete":
         reason = item["reason"]
-        if reason == "Link or reparse point. Target not followed.":
+        if reason.startswith("Link "):
             return "Links skipped"
         if reason.startswith("Entry limit reached."):
             return "Entry limit reached, remaining files skipped"
@@ -94,7 +95,8 @@ def render_audit(report: dict, *, details: bool = False) -> None:
     )
     _print(
         f"High {s['high']} • Medium {s['medium']} • Low {s['low']} • "
-        f"Coverage gaps {s['gaps']} • Omitted {s['omitted']}"
+        f"Coverage gaps {s['gaps']} • Omitted {s['omitted']} • "
+        f"Excluded {s['excluded']}"
     )
     groups = {"medium": Counter(), "low": Counter()}
     if s["high"] or (details and report["findings"]):
@@ -147,14 +149,19 @@ def render_terminal(
     for package, report in reports.items():
         rating = report["risk"]
         incomplete = is_incomplete(report["findings"])
-        summary = f"{package}: {rating['score']}/100 ({rating['severity']})"
+        summary = f"{package}: "
+        if report.get("verdict"):
+            summary += f"{report['verdict']}  "
+        summary += f"{rating['score']}/100 ({rating['severity']})"
         if report.get("version"):
             summary += f"  version {report['version']}"
-        if incomplete:
+        if incomplete and "verdict" not in report:
             summary += "  INCOMPLETE"
         _print(summary, 33 if incomplete else colors[rating["severity"]])
         if report.get("sha256"):
             _print(f"  SHA-256  {report['sha256']}")
+        if report.get("freshness", {}).get("metadata"):
+            _print(f"  Registry data from {report['freshness']['metadata']}")
         shown: dict[str, int] = {}
         for item in report["findings"]:
             check = item["check"]

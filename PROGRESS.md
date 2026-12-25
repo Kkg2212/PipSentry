@@ -38,7 +38,26 @@ This file records decisions, evidence and open items. Newest evidence goes under
 | `test_pypi_client::test_network_failure_is_not_reported_as_missing` | The fake fails on every attempt, and the attempt count is asserted | Connection errors are retried (1.4) |
 | `test_pypi_client::test_failed_requests_are_paced` | The retry happens inside one call | Same (1.4) |
 | `test_static_analysis::test_dropped_download_is_retried_...` | Gives up after `ATTEMPTS`, was 2. Renamed without "once" | Same (1.4) |
+| `test_pypi_client`, `test_static_analysis`, `test_cli` fakes | The fake responses gained `headers` and `close()` like real ones. `test_download_sandbox_always_cleaned` now also checks the reason for each failure | It passed for `digest`, `stream` and `redirect` because the fake crashed (1.4) |
+| `test_hardening::test_oversized_members_are_also_capped` | The fake member returns code, not a failure | Oversized modules are read to tell data from code (1.5) |
+| `test_evasion::test_worker_never_loads_modules_installed_beside_it` | Expects the worker's line protocol | Findings are streamed per file (1.5) |
+| `test_audit`, `test_upgrade` login tests | Pass `--require-auth` | OS login is opt-in (1.6) |
+| `test_cli::test_version_flag` | Expects `pipsentry` | The documented name (1.8) |
+| `test_cli::test_scan_requirements_json` | Two `verdict` fields added | Verdicts are reported (1.7) |
 
 ## Decisions
 
+- Retries: 4 attempts, 0.5 s doubling to at most 8 s with jitter. `Retry-After` up to 30 s is honoured.
+  A longer one stops all requests to that host and the result is INCOMPLETE.
+- Cache lifetimes: 1 hour for project data and advisories, 10 minutes for "not found", 7 days for
+  provenance, 30 days for metadata tied to a digest. Every entry has a SHA-256 and its own key inside.
+- The worker names the file that crashed or hung and restarts without it, up to 5 times. A C-level timer
+  ends a file after 25 s, because a Python timer cannot interrupt the parser.
+- A module over 2 MiB is tolerated only when a strict token grammar proves it has no calls, imports,
+  subscripts or definitions. Otherwise it is INCOMPLETE.
+- `.gitignore` is honoured only in a readable Git repository and never for committed files. Otherwise a
+  downloaded folder could exempt its own malware. Git itself is not run, because repository settings can
+  name commands.
+- Checks the user turns off (`--offline`, `--no-download`) give INCOMPLETE but exit 0. `--strict` fails.
+- `pyobjc` moved to the `auth` extra, since login is opt-in.
 - Work happens on branch `trust-gate-overhaul`. Nothing is pushed, tagged or published.

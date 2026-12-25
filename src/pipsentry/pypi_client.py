@@ -247,9 +247,15 @@ class PyPIClient:
         self.cache = DiskCache(
             self.cache_dir, max_bytes=MAX_CACHE, clock=lambda: _now()
         )
-        self._memory: dict[tuple[str, str | None], dict | None] = {}
+        # Per thread, so parallel lookups cannot evict each other's project.
+        self._local = threading.local()
         self._ages: dict[tuple[str, str | None], float] = {}
-        self._lock = threading.Lock()
+
+    @property
+    def _memory(self) -> dict[tuple[str, str | None], dict | None]:
+        if not hasattr(self._local, "memory"):
+            self._local.memory = {}
+        return self._local.memory
 
     def get(self, package: str, version: str | None = None) -> dict | None:
         """404 means absent. A failed request always raises PyPIError."""
@@ -257,14 +263,12 @@ class PyPIClient:
         if version is not None:
             version = str(Version(version))
         key = (name, version)
-        with self._lock:
-            if key in self._memory:
-                return self._memory[key]
+        if key in self._memory:
+            return self._memory[key]
         value = self._fetch(name, version)
-        with self._lock:
-            while len(self._memory) >= 2:
-                del self._memory[next(iter(self._memory))]
-            self._memory[key] = value
+        while len(self._memory) >= 2:
+            del self._memory[next(iter(self._memory))]
+        self._memory[key] = value
         return value
 
     def fetched_at(self, package: str, version: str | None = None) -> float | None:

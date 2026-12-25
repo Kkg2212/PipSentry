@@ -2,9 +2,9 @@
 
 **Review Python projects and dependency changes before you install.**
 
-Run `sentry <command>` in Terminal or PowerShell. Use `sentry audit` for a folder,
-`sentry diff` to review a dependency update, `sentry check` for package names and
-`sentry scan` for a manifest, source tree or archive.
+Run `pipsentry` in Terminal or PowerShell. Use `pipsentry audit` for a folder,
+`pipsentry diff` to review a dependency update, `pipsentry check` for package names and
+`pipsentry scan` for a manifest, source tree or archive.
 
 ## Install from GitHub
 
@@ -15,17 +15,15 @@ pipx ensurepath
 pipx install git+https://github.com/Kkg2212/PipSentry.git
 ```
 
-Reopen the terminal if needed. Verify with `sentry --version` and `sentry --help`.
-The package name is still `pipsentry`. The original command remains available
-for scripts and for systems where another tool owns the `sentry` command.
+Reopen the terminal if needed. Verify with `pipsentry --version` and `pipsentry --help`.
 Use `pipx upgrade pipsentry` to update or `pipx uninstall pipsentry` to remove it.
 
 ## Audit the current folder
 
 ```sh
-sentry audit
-sentry audit ./project --details --fail-on medium
-sentry audit ./project --html review.html
+pipsentry audit
+pipsentry audit ./project --details --fail-on medium
+pipsentry audit ./project --html review.html
 ```
 
 Approve the system prompt for each audit. The audit runs with your existing
@@ -35,8 +33,8 @@ permissions. PipSentry never reads your password or biometric data.
 - **Windows 11** uses [Windows Hello](https://learn.microsoft.com/windows/win32/api/userconsentverifierinterop/nf-userconsentverifierinterop-iuserconsentverifierinterop-requestverificationforwindowasync) in a console with a configured PIN or biometric.
 - **Linux** requires `/usr/bin/pamtester`, an interactive terminal and a working PAM login policy.
 
-Choose another folder with `sentry audit ./project`. To save a report locally,
-run `sentry audit ./project --json > report.json`. Keep reports private because
+Choose another folder with `pipsentry audit ./project`. To save a report locally,
+run `pipsentry audit ./project --json > report.json`. Keep reports private because
 they include relative paths and package names.
 
 The audit recursively checks the selected working tree, including hidden folders.
@@ -73,8 +71,8 @@ Review flagged items before acting. A low score cannot establish safety.
 ## Compare dependency updates offline
 
 ```sh
-sentry diff old.txt requirements.txt
-sentry diff previous/uv.lock uv.lock --json --fail-on-change
+pipsentry diff old.txt requirements.txt
+pipsentry diff previous/uv.lock uv.lock --json --fail-on-change
 ```
 
 Compare two requirements files (`.txt` or `.in`), `pyproject.toml` files or supported
@@ -97,13 +95,13 @@ public PyPI by default, sending project names and selected versions. Use
 `--offline` for private names. Local archives always stay offline.
 
 ```sh
-sentry check requests 'six==1.17.0' --no-download
-sentry check requests reqeusts --offline --fail-on medium
-sentry scan requirements.txt --strict --fail-on high
-sentry scan uv.lock --json
-sentry scan pyproject.toml --sarif
-sentry scan ./src --offline
-sentry scan dist/example.whl --sha256 "$EXPECTED_SHA256"
+pipsentry check requests 'six==1.17.0' --no-download
+pipsentry check requests reqeusts --offline --fail-on medium
+pipsentry scan requirements.txt --strict --fail-on high
+pipsentry scan uv.lock --json
+pipsentry scan pyproject.toml --sarif
+pipsentry scan ./src --offline
+pipsentry scan dist/example.whl --sha256 "$EXPECTED_SHA256"
 ```
 
 A batch check reviews each distinct name and version constraint once. Put the
@@ -116,10 +114,18 @@ and inspect up to one source archive and one wheel. Use a lockfile for resolved
 versions. `--no-download` skips archives, `--no-cache` bypasses the 24-hour
 metadata cache and `--no-snippets` hides source excerpts.
 
-**Exit codes** are 0 for completed checks, 1 for high audit findings, coverage
-failures or a selected risk threshold, 2 for invalid usage or report creation errors, and 3 for failed
-audit authentication. Focused checks require `--fail-on medium` or `--fail-on high`
-to block on risk alone. Hash mismatches always fail. `--strict` blocks on partial coverage.
+**Exit codes** are the same for every command, the pre-commit hook and the action.
+
+| Code | Meaning |
+|---|---|
+| `0` | Nothing reached the failure threshold and no required check was missed |
+| `1` | BLOCK, INCOMPLETE, a scan problem, or REVIEW with `--fail-on review` |
+| `2` | Wrong arguments, or the input or report path cannot be used |
+| `3` | `audit --require-auth` could not verify you |
+
+The pull-request action fails on REVIEW. Everything else fails on BLOCK by default.
+Checks you turn off with `--offline` or `--no-download` make a result INCOMPLETE
+without failing the command. `--strict` also fails on tolerated gaps.
 
 ## Development
 

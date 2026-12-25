@@ -7,6 +7,18 @@ from pathlib import Path
 from threading import Event
 
 REASON = "authorize a read-only PipSentry audit of the selected folder"
+_NEEDS = {
+    "darwin": "macOS needs Touch ID or a login password, and the auth extra: "
+    'pip install "pipsentry[auth]".',
+    "win32": "Windows needs Windows Hello set up, and a normal console window.",
+    "linux": "Linux needs an interactive terminal, /usr/bin/pamtester and a PAM "
+    "login policy.",
+}
+
+
+def requirements() -> str:
+    """What identity checks need on this system, for the error message."""
+    return _NEEDS.get(sys.platform, "This system has no supported identity check.")
 
 
 def _mac() -> bool:
