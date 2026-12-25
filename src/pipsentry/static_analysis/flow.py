@@ -16,9 +16,12 @@ running out of steps before the code that runs unasked is covered is reported as
 from __future__ import annotations
 
 import ast
+import operator
 import posixpath
 import re
 import sys
+import textwrap
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from keyword import iskeyword
@@ -170,6 +173,8 @@ class Module:
     vars: dict[str, Value] = field(default_factory=dict)
     stars: list[str] = field(default_factory=list)
     main: bool = False
+    # Names such as PY2 that only ever hold the result of a Python version test.
+    flags: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass(eq=False, slots=True)
@@ -293,6 +298,10 @@ _RELEVANT = re.compile(
     rb"|getenv|marshal|b64decode|\.ssh|\.aws|pty",
     re.IGNORECASE,
 )
+
+
+# A gap in generated code that is filled with the content of a file or a reply.
+_FILE_GAP = re.compile(r"\bopen\(|\bread(?:_text|_bytes|lines?)?\(|\brecv\(|\binput\(")
 
 
 class _OutOfSteps(Exception):
@@ -527,6 +536,8 @@ class Flow:
         module.vars["__package__"] = Value(self.package_of(module))
         tree = self.tree(path)
         if tree is not None:
+            if b"version_info" in self.files[path]:
+                module.flags = _version_flags(tree)
             frame = Frame(module.vars, module)
             self.nested(lambda: self.block(tree.body, frame))
         return module
@@ -1175,11 +1186,21 @@ class Flow:
             return self.path_value("join", [left, right])
         if op == "Mod" and a and left.known and isinstance(left.const, (str, bytes)):
             values = right.ref.items if isinstance(right.ref, Seq) else [right]
-            parts = [text(v) or "‹?›" for v in values]
-            spots = iter(parts)
+            spots = iter(values)
+            pairs = right.ref.pairs if isinstance(right.ref, Map) else None
+
+            def fill(match: re.Match) -> str:
+                if match["name"] is None or pairs is None:
+                    value = next(spots, Value())
+                else:
+                    value = pairs.get(match["name"], Value())
+                if match["kind"] in "ra":
+                    return repr(value.const) if value.known else hole("repr()")
+                return _shown(value)
+
             filled = re.sub(
-                r"%(?:\(\w+\))?[-+ #0]*\d{0,3}(?:\.\d{1,3})?[a-zA-Z]",
-                lambda _: next(spots, "‹?›"),
+                r"%(?:\((?P<name>\w+)\))?[-+ #0]*\d{0,3}(?:\.\d{1,3})?(?P<kind>[a-zA-Z])",
+                fill,
                 a[:100_000],
             )
             return Value(sym=filled.replace("%%", "%"), taints=taints)
@@ -1216,7 +1237,12 @@ class Flow:
             taints.update(self.taints(value))
             plain = getattr(part, "format_spec", None) is None
             known &= value.known and plain
-            parts.append(text(value) or "‹?›")
+            if getattr(part, "conversion", -1) in (ord("r"), ord("a")):
+                known = False
+                shown = repr(value.const) if value.known else hole("repr()")
+                parts.append(shown)
+                continue
+            parts.append(_shown(value))
         whole = "".join(parts)
         if known:
             try:
@@ -1546,7 +1572,7 @@ class Flow:
 
     def path_value(self, name: str, parts: list[Value]) -> Value:
         taints = self.all_taints(parts)
-        texts = [text(part) or "‹?›" for part in parts]
+        texts = [_shown(part) for part in parts]
         try:
             result = path_function(name, texts)
         except Unfoldable:
@@ -1663,7 +1689,7 @@ class Flow:
         if name == "format" and text(receiver):
             named = {k: text(v) for k, v in kwargs.items()}
             taints = self.all_taints([receiver, *args, *kwargs.values()])
-            whole = format_text(text(receiver), [text(a) or "‹?›" for a in args], named)
+            whole = format_text(text(receiver), [_shown(a) for a in args], named)
             if HOLE.search(whole) or not receiver.known:
                 return Value(sym=whole, taints=taints)
             return Value(whole, taints=taints)
@@ -1742,7 +1768,7 @@ class Flow:
                 return Value(glue.join(i.const for i in items), taints=taints)
             return Value(taints=taints)
         return Value(
-            sym=text(separator).join(text(i) or "‹?›" for i in items[:200]),
+            sym=text(separator).join(_shown(i) for i in items[:200]),
             taints=taints,
         )
 
@@ -1800,7 +1826,8 @@ class Flow:
             if name == "reverse":
                 ref.items.reverse()
                 for item in ref.items[:1]:
-                    item.taints.setdefault("scrambled", "")
+                    if isinstance(item.const, (str, bytes, int)):
+                        item.taints.setdefault("scrambled", "")
                 return Value(None)
             if name == "copy":
                 return Value(ref=Seq(ref.items, ref.exact), taints=receiver.taints)
@@ -1879,11 +1906,19 @@ class Flow:
 
         Only plain names, numbers and strings can fill a gap without changing what
         the fixed text does, so this holds for generated accessors and the like.
-        It is not used when the text consists of gaps only.
+        None if a gap can hold statements: the text is gaps only, a gap is a whole
+        line, or it is filled with the content of a file.
         """
         if not value.sym or len(HOLE.sub("", value.sym).strip()) < 8:
             return None
-        return HOLE.sub("_", value.sym)
+        if any(_FILE_GAP.search(gap) for gap in HOLE.findall(value.sym)):
+            return None
+        source = value.sym.replace(hole("repr()"), "''")
+        if re.search(r"(?m)^[ \t]*(?:‹[^›]*›[ \t]*)+$", source):
+            return None
+        source = HOLE.sub("_", source)
+        # ``def name{signature}:`` has its parentheses inside the gap.
+        return re.sub(r"(?m)^([ \t]*(?:async )?def \w+)[ \t]*:", r"\1(*_):", source)
 
     def execute_text(
         self, source: str, frame, node, expression, origin=""
@@ -2019,6 +2054,11 @@ class Flow:
                     self.run(ref, [], {}, frame, where)
 
 
+def _shown(value: Value) -> str:
+    """The text of a value inside a longer text. Known empty text stays empty."""
+    return text(value) if value.known else text(value) or "‹?›"
+
+
 def _plain(taints: Taints) -> Taints:
     """Without the mark for text put together from pieces, which other calls end."""
     return {kind: where for kind, where in taints.items() if kind != "scrambled"}
@@ -2044,8 +2084,11 @@ def _canonical(name: str) -> str:
 def _static_test(node: ast.expr, module: Module) -> bool | None:
     """The result of a test that has only one outcome here, such as a __main__ guard.
 
-    Variables are never trusted for this: other code could have changed them.
+    Variables are never trusted for this, because other code could have changed them.
+    The exception is a name whose one assignment is a test for Python 2 or 3.
     """
+    if isinstance(node, ast.Name) and node.id in module.flags:
+        return module.flags[node.id]
     if isinstance(node, ast.Constant):
         return bool(node.value)
     if isinstance(node, ast.Name) and node.id == "TYPE_CHECKING":
@@ -2062,6 +2105,9 @@ def _static_test(node: ast.expr, module: Module) -> bool | None:
             return decisive
         return None if None in found else not decisive
     if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        python = _python_test(node.left, node.ops[0], node.comparators[0])
+        if python is not None:
+            return python
         sides = (node.left, node.comparators[0])
         names = {s.id for s in sides if isinstance(s, ast.Name)}
         values = {s.value for s in sides if isinstance(s, ast.Constant)}
@@ -2071,6 +2117,64 @@ def _static_test(node: ast.expr, module: Module) -> bool | None:
             if isinstance(node.ops[0], ast.NotEq):
                 return not module.main
     return None
+
+
+def _version_flags(tree: ast.Module) -> dict[str, bool]:
+    stores = Counter(
+        n.id
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)
+    )
+    found = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Compare)
+            and len(node.value.ops) == 1
+            and stores[node.targets[0].id] == 1
+        ):
+            test = node.value
+            known = _python_test(test.left, test.ops[0], test.comparators[0])
+            if known is not None:
+                found[node.targets[0].id] = known
+    return found
+
+
+def _python_test(left: ast.expr, op: ast.cmpop, right: ast.expr) -> bool | None:
+    """Tests that tell Python 2 from 3. The minor version is never assumed."""
+    compare = _COMPARISONS.get(type(op))
+    if compare is None:
+        return None
+    try:
+        wanted = ast.literal_eval(right)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+    spelled = (
+        ast.unparse(left) if isinstance(left, (ast.Attribute, ast.Subscript)) else ""
+    )
+    if spelled in ("sys.version_info[0]", "sys.version_info.major"):
+        return compare(3, wanted) if type(wanted) is int else None
+    if spelled in ("sys.version_info", "sys.version_info[:2]") and (
+        isinstance(wanted, tuple) and wanted and type(wanted[0]) is int
+    ):
+        # (3, x) is decided by the minor version, except for "at least 3.0".
+        if wanted[0] != 3:
+            return compare((3,), wanted[:1])
+        if not any(wanted[1:]) and isinstance(op, (ast.GtE, ast.Lt)):
+            return isinstance(op, ast.GtE)
+    return None
+
+
+_COMPARISONS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
 
 
 # Commands that pip and build frontends give to setup.py.
@@ -2121,6 +2225,15 @@ def _simple(body: list[ast.stmt]) -> bool:
 def _h_exec(flow, name, args, kwargs, frame, node):
     code = args[0] if args else kwargs.get("source", Value())
     return flow.execute(code, frame, node, expression=name == "eval")
+
+
+def _h_dedent(flow, name, args, kwargs, frame, node):
+    value = args[0] if args else Value()
+    if value.known and isinstance(value.const, str):
+        return Value(textwrap.dedent(value.const), taints=value.taints)
+    if value.sym:
+        return Value(sym=textwrap.dedent(value.sym), taints=value.taints)
+    return value
 
 
 def _h_compile(flow, name, args, kwargs, frame, node):
@@ -2189,7 +2302,13 @@ def _h_list(flow, name, args, kwargs, frame, node):
         inner = flow.element(args[-1] if name == "filter" else args[0])
         return Value(ref=Seq([inner], False), taints=args[0].taints)
     if name == "reversed":
-        items = [i.tainted({"scrambled": ""}) for i in reversed(items)]
+        # Only text can be hidden by reversing it. A list of classes cannot.
+        items = [
+            i.tainted({"scrambled": ""})
+            if isinstance(i.const, (str, bytes, int))
+            else i
+            for i in reversed(items)
+        ]
     return Value(ref=Seq(items))
 
 
@@ -2465,7 +2584,7 @@ _HANDLERS: dict[str, Callable] = {
     "compile": _h_compile,
     "types.FunctionType": lambda f, n, a, k, fr, nd: _run_code_object(f, a, fr, nd),
     "types.LambdaType": lambda f, n, a, k, fr, nd: _run_code_object(f, a, fr, nd),
-    "textwrap.dedent": _h_compile,
+    "textwrap.dedent": _h_dedent,
     "__import__": _h_import,
     "importlib.import_module": _h_import,
     "importlib.__import__": _h_import,
@@ -2697,6 +2816,7 @@ def _analyze(
             job("startup", name, flow.load, name)
     for entry in startup:
         job("startup", entry, flow.call_entry, entry)
+    build_labels = {label for kind, label, _ in jobs if kind == "install"}
     # Roots that run unasked share the budget, and none can use up more than a part.
     share = max(flow.steps // max(1, len(jobs)), flow.steps // 4, 1)
     gaps = [
@@ -2756,6 +2876,7 @@ def _analyze(
             Finding(
                 "incomplete",
                 f"Following the code that {shown} runs reached the step limit.",
+                context="install" if set(gaps) <= build_labels else "",
             )
         )
     if flow.crashed:

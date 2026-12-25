@@ -14,7 +14,7 @@ from pipsentry.models import Finding
 from pipsentry.static_analysis.facts import NATIVE, Examination, Facts
 
 # Bytes of Python and scripts read from the other wheels of one release.
-MAX_UNIQUE = 16 * 1024 * 1024
+MAX_UNIQUE = 48 * 1024 * 1024
 MAX_LISTINGS = 400
 _CODE = (".py", ".pyw", ".pth", ".start", ".pyc")
 
@@ -146,10 +146,13 @@ class WheelComparison:
                 unique = [
                     m for m in listing if _worth_reading(m[0]) and _key(m) not in seen
                 ]
+                size = sum(m[1] for m in unique)
+                if size > budget:
+                    work.append((item, [], position, "Too much code differs to read."))
+                    continue
                 seen.update(map(_key, unique))
-                budget -= sum(m[1] for m in unique)
-                over = "Too much code differs to read." if unique and budget < 0 else ""
-                work.append((item, unique, position, over))
+                budget -= size
+                work.append((item, unique, position, ""))
 
             def read(job) -> tuple[list[Finding], Artifact]:
                 item, unique, position, problem = job

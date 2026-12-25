@@ -249,3 +249,26 @@ def test_no_installable_file_for_the_target_is_said_plainly(
     assert code == 1
     [finding] = [f for f in report["findings"] if f["check"] == "missing_release"]
     assert "3.12-linux-x86_64" in finding["reason"]
+
+
+def test_what_the_wheel_leaves_out_counts_less():
+    from pipsentry.models import Finding
+    from pipsentry.static_analysis.analyzer import installed_paths, unused_build
+    from pipsentry.static_analysis.facts import Facts
+
+    files = {"demo/a.py": [1, 1], "demo/b.cpython-313-darwin.so": [1, 1]}
+    installed = installed_paths(Facts(files=files))
+
+    def seen(path, check="import_execution", severity="medium", context="import"):
+        finding = Finding(check, "R.", path, severity=severity, context=context)
+        found = unused_build(finding, installed)
+        return found.check, found.severity
+
+    for path in ("demo-1/demo/a.py", "demo-1/src/demo/a.py", "demo-1/demo/b.py"):
+        assert seen(path) == ("import_execution", "medium")
+    assert seen("demo-1/tests/a.py") == ("import_execution", "low")
+    # A proven chain is still worth a look, for people who build from source.
+    assert seen("demo-1/doc/conf.py", "remote_execution", "high")[1] == "medium"
+    assert seen("demo-1/bad.py", "unreadable_source", "", "")[0] == "skipped_source"
+    assert seen("demo-1/demo/a.py", "unreadable_source", "", "")[0] != "skipped_source"
+    assert seen(None, "incomplete", "", "")[0] == "incomplete"

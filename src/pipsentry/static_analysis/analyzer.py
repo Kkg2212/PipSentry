@@ -16,6 +16,7 @@ import tempfile
 import tomllib
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
@@ -24,6 +25,8 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from pipsentry.models import Finding
+from pipsentry.scoring import INCOMPLETE_SIGNALS
+from pipsentry.static_analysis.behaviour import AUTOMATIC
 from pipsentry.static_analysis.facts import (
     NATIVE,
     Examination,
@@ -906,6 +909,7 @@ def _inspect_files(
     """
     findings: list[Finding] = []
     counts: dict[str, int] = {}
+    kept: Counter[tuple[str, str]] = Counter()
     unreadable: list[Finding] = []
     blocking = False
     sources = total = 0
@@ -921,9 +925,11 @@ def _inspect_files(
     members = _Members(facts, wheel, guard)
 
     def keep(finding: Finding) -> None:
-        check = finding.check
+        # Each severity has its own room, so harmless hits cannot crowd out a bad one.
+        check, severity = finding.check, finding.severity
         counts[check] = counts.get(check, 0) + 1
-        if counts[check] <= MAX_EXAMPLES:
+        kept[check, severity] += 1
+        if kept[check, severity] <= MAX_EXAMPLES:
             findings.append(finding)
 
     try:
@@ -1083,13 +1089,14 @@ def _inspect_files(
         installed = unreadable_count - sum(f.file in away for f in unreadable)
         blocking |= installed > sources * MAX_UNREADABLE_SHARE
         check = "unreadable_source" if blocking else "skipped_source"
-        counts[check] = unreadable_count
+        counts[check] = kept[check, ""] = unreadable_count
         findings.extend(replace(f, check=check) for f in unreadable)
-    for check, count in counts.items():
-        if count > MAX_EXAMPLES:
-            findings.append(
-                Finding(check, f"{count - MAX_EXAMPLES} more similar findings omitted.")
-            )
+    shown = {(f.check, f.severity) for f in findings}
+    for (check, severity), count in kept.items():
+        # No example left means that following the calls has rated all of them.
+        if count > MAX_EXAMPLES and (check, severity) in shown:
+            note = f"{count - MAX_EXAMPLES} more similar findings omitted."
+            findings.append(Finding(check, note, severity=severity))
     if not (sources or links or counts.get(INSTALL_HOOK) or counts.get("incomplete")):
         findings.append(
             Finding(
@@ -1152,13 +1159,39 @@ def has_usable_wheel(files: list[dict], env: Environment | None) -> bool:
     )
 
 
-def unused_build(finding: Finding) -> Finding:
-    """Build code matters less where pip installs a wheel and never runs it.
+def _module_path(path: str) -> str:
+    """Without any suffix, so that ``a/b.py`` matches ``a/b.cpython-313-darwin.so``."""
+    folder, _, base = path.rpartition("/")
+    return f"{folder}/{base.partition('.')[0]}"
 
-    It still runs with ``--no-binary`` or on another system, so it is not dropped:
-    a proven chain of behaviour stays worth a review.
+
+def installed_paths(facts: Facts) -> set[str]:
+    return {_module_path(path) for path in facts.files}
+
+
+def in_wheel(name: str, installed: set[str]) -> bool:
+    """True if this file of a source archive ends up anywhere in the wheel."""
+    parts = archive_relative(name).split("/")
+    return any(
+        _module_path("/".join(parts[start:])) in installed
+        for start in range(len(parts))
+    )
+
+
+def unused_build(finding: Finding, installed: set[str] | None = None) -> Finding:
+    """What only the source archive has matters less where pip installs a wheel.
+
+    That is code that builds the package, and files that the wheel does not hold.
+    Both still count with ``--no-binary`` or on another system, so they are not
+    dropped: a proven chain of behaviour stays worth a review.
     """
-    if finding.context != "install":
+    absent = bool(installed and finding.file and not in_wheel(finding.file, installed))
+    if finding.context != "install" and not absent:
+        return finding
+    if finding.check in ("incomplete", "unreadable_source"):
+        reason = f"{finding.reason.rstrip('.')}. pip uses the wheel here instead."
+        return replace(finding, check="skipped_source", reason=reason)
+    if finding.context not in AUTOMATIC:
         return finding
     severity = "medium" if finding.severity == "high" else "low"
     reason = f"{finding.reason.rstrip('.')}. pip uses the wheel here instead."
@@ -1253,8 +1286,17 @@ class StaticAnalysisCheck:
 
         primary = None
         usable = has_usable_wheel(files, self.env)
-        for item in chosen:
-            examination = self._inspect(item)
+        examined = [(item, self._inspect(item)) for item in chosen]
+        installed = None
+        for item, examination in examined:
+            whole = not any(
+                f.check in INCOMPLETE_SIGNALS and f.file is None
+                for f in examination.findings
+            )
+            if item.get("packagetype") == "bdist_wheel" and whole:
+                installed = installed_paths(examination.facts)
+                break
+        for item, examination in examined:
             problem = next(
                 (
                     f.reason
@@ -1269,7 +1311,7 @@ class StaticAnalysisCheck:
             coverage.facts.setdefault(kind, examination.facts)
             found = examination.findings
             if kind == "sdist" and usable:
-                found = [unused_build(f) for f in found]
+                found = [unused_build(f, installed) for f in found]
             if kind == "wheel" and primary is None:
                 primary = item
             add(found)
