@@ -185,7 +185,8 @@ def test_unrelated_library_operations_do_not_escalate_a_startup_hook():
     hook = analyze_source(
         b"import base64\neval(source)\nbase64.b64decode(b'MQ==')", "setup.py"
     )
-    assert _score(hook)["severity"] == "high"
+    # Three weak signals in one build script are still weak (no additive scoring).
+    assert _score(hook)["severity"] == "medium"
 
 
 def test_bulk_environment_transfer_is_correlated_with_network_call():

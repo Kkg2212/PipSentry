@@ -46,6 +46,10 @@ This file records decisions, evidence and open items. Newest evidence goes under
 | `test_cli::test_scan_requirements_json` | Two `verdict` fields added | Verdicts are reported (1.7) |
 | Fakes in `test_releases`, `test_cli`, `test_policy`, `test_hardening`, `test_upgrade` | Gained `index()` and return an `Examination`. Calls that are not about dependencies pass `--no-deps` | File lists come from the Simple API, and the full tree is checked by default (2.1-2.3) |
 | `test_static_analysis` archive cases | Named test ids | Archive bytes contain a timestamp, which broke parallel runs |
+| `test_detection::test_network_or_process_call_on_import` | `pkg/tests/test_mod.py` is now reported too | Folder names are ignored (3.1) |
+| `test_evasion::test_import_time_calls_...` | Checks which calls the import reaches, in place of which folders look importable | Call graph (3.1) |
+| `test_hardening::test_unrelated_library_operations_...`, `test_reporting::test_score_is_capped_...` | Three weak signals stay medium. Two signals give the higher score, not the sum | No additive scoring (3.4) |
+| `test_static_analysis::test_static_download_checks_digest_...` | Expects `dynamic_target` for `exec` of unknown code | The check now has its own name (3.3) |
 
 ## Decisions
 

@@ -7,13 +7,20 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True, slots=True)
 class Finding:
-    """Evidence for review. Only the signal type changes the score."""
+    """Evidence for review.
+
+    ``severity`` is empty for checks whose severity never varies (scoring.SIGNALS).
+    ``context`` says when the code runs and ``trace`` lists the calls that lead there.
+    """
 
     check: str
     reason: str
     file: str | None = None
     line: int | None = None
     snippet: str | None = None
+    severity: str = ""
+    context: str = ""
+    trace: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,66 +1,107 @@
-"""Turn findings into a 0-100 review priority."""
+"""How serious a package's findings are.
 
-# Points per signal. A signal counts once per package however often it fires,
-# so botocore's hundreds of env lookups don't add up to a high score.
-WEIGHTS = {
-    # Registry and name signals
-    "missing": 70,
-    "missing_release": 70,
-    # The project name was guessed from an import, so a miss proves nothing.
-    "unresolved_import": 0,
-    "known_vulnerability": 70,
-    "hash_mismatch": 100,
-    "yanked": 60,
-    "typosquat": 45,
-    "release_gap": 20,
-    "repo_mismatch": 20,
-    "new_package": 15,
-    "unknown_age": 5,
-    "few_releases": 5,
-    "stale": 5,
-    "missing_links": 5,
-    # Static source signals
-    "install_hook": 40,
-    # Network or process calls in module code that runs as soon as it's imported.
-    "import_execution": 40,
-    "environment_transfer": 70,
-    "decoded_execution": 60,
-    # Downloaded code executed, or a download-and-run shell command at install.
-    "remote_execution": 70,
-    # An installed command takes the name of pip, git, python and so on.
-    "shadowed_command": 70,
-    # Python would run bytecode that has no source, or that it never checks.
-    "bytecode_only": 40,
-    "unchecked_bytecode": 40,
-    "shell_download": 20,
-    "unsafe_archive_path": 70,
-    "duplicate_source": 60,
+The most serious finding decides. Weak signals never add up to a stronger one: ten
+reasons to be slightly curious are not proof of an attack.
+
+HIGH needs a chain of behaviour, such as credentials that reach the network, or a hard
+fact, such as a hash that does not match. MEDIUM is one thing a person should look at.
+LOW is context. Coverage and data age are reported on their own (see artifacts.Coverage
+and the ``freshness`` field), never mixed into the severity.
+"""
+
+from __future__ import annotations
+
+from typing import NamedTuple
+
+LOW, MEDIUM, HIGH = "low", "medium", "high"
+SEVERITIES = (LOW, MEDIUM, HIGH)
+CONFIDENCES = (LOW, MEDIUM, HIGH)
+
+
+class Signal(NamedTuple):
+    severity: str
+    confidence: str
+    # Where to look first: a rank inside the severity band, not a sum.
+    points: int
+
+
+def _low(points: int, confidence: str = MEDIUM) -> Signal:
+    return Signal(LOW, confidence, points)
+
+
+# Severity when the finding itself does not say, how sure the check is, and priority.
+SIGNALS = {
+    # Hard facts from the registry or the files
+    "hash_mismatch": Signal(HIGH, HIGH, 100),
+    "missing": Signal(HIGH, HIGH, 70),
+    "missing_release": Signal(HIGH, HIGH, 70),
+    "known_vulnerability": Signal(HIGH, HIGH, 70),
+    "yanked": Signal(HIGH, HIGH, 60),
+    "unsafe_archive_path": Signal(HIGH, HIGH, 70),
+    "unsafe_build_path": Signal(HIGH, HIGH, 70),
+    "duplicate_source": Signal(HIGH, HIGH, 60),
     # A tar link replaces a source file with content that wasn't inspected.
-    "linked_source": 60,
+    "linked_source": Signal(HIGH, HIGH, 60),
+    # An installed command takes the name of pip, git, python and so on.
+    "shadowed_command": Signal(HIGH, HIGH, 70),
+    # Behaviour chains
+    "reverse_shell": Signal(HIGH, HIGH, 95),
+    "environment_transfer": Signal(HIGH, HIGH, 90),
+    "credential_transfer": Signal(HIGH, HIGH, 90),
+    "remote_execution": Signal(HIGH, HIGH, 85),
+    "dropped_execution": Signal(HIGH, HIGH, 85),
+    "decoded_execution": Signal(HIGH, HIGH, 80),
+    "persistence": Signal(HIGH, HIGH, 80),
+    "exfil_endpoint": Signal(MEDIUM, HIGH, 55),
+    "hidden_endpoint": Signal(MEDIUM, MEDIUM, 55),
+    "host_transfer": Signal(HIGH, MEDIUM, 75),
+    # .pth, .start and sitecustomize code runs in every Python process.
+    "startup_execution": Signal(HIGH, MEDIUM, 65),
+    # One thing to look at
+    "typosquat": Signal(MEDIUM, MEDIUM, 45),
+    "import_execution": Signal(MEDIUM, MEDIUM, 40),
+    "install_hook": Signal(MEDIUM, MEDIUM, 40),
+    "dynamic_target": Signal(MEDIUM, MEDIUM, 40),
+    # Python would run bytecode that has no source, or that it never checks.
+    "bytecode_only": Signal(MEDIUM, HIGH, 40),
+    "unchecked_bytecode": Signal(MEDIUM, HIGH, 40),
+    # Context
+    "release_gap": _low(20),
+    "repo_mismatch": _low(20),
+    "shell_download": _low(20),
+    "credential_access": _low(20),
+    "new_package": _low(15, HIGH),
     # A local build backend is a review point even without suspicious calls.
-    "in_tree_backend": 10,
-    "unsafe_build_path": 70,
-    "startup_execution": 60,
-    "credential_access": 30,
-    "dynamic_exec": 10,
-    "encoded_payload": 10,
-    "env_access": 5,
-    "obfuscation": 5,
-    # A check couldn't finish. No points, but the CLI exits 1 for these.
-    "incomplete": 0,
-    "unreadable_source": 0,
+    "in_tree_backend": _low(10, HIGH),
+    "build_command": _low(10),
+    "dynamic_exec": _low(10),
+    "encoded_payload": _low(10),
+    "env_access": _low(5),
+    "obfuscation": _low(5, LOW),
+    "unknown_age": _low(5),
+    "few_releases": _low(5),
+    "stale": _low(5),
+    "missing_links": _low(5),
+    # The project name was guessed from an import, so a miss proves nothing.
+    "unresolved_import": _low(0, LOW),
+    # Coverage. These say what was not checked and carry no severity.
+    "incomplete": _low(0, HIGH),
+    "unreadable_source": _low(0, HIGH),
     # A stray file Python can't parse; shown, but not a gap worth failing on.
-    "skipped_source": 0,
-    "skipped_wheel": 0,
+    "skipped_source": _low(0, HIGH),
+    "skipped_wheel": _low(0, HIGH),
     # A big module that holds only literal data. Named, but not a failure.
-    "oversized_data": 0,
+    "oversized_data": _low(0, HIGH),
     # Other platforms' wheels were compared, not read in full.
-    "wheels_compared": 0,
+    "wheels_compared": _low(0, HIGH),
     # Compiled code is named, never analysed.
-    "native_code": 0,
+    "native_code": _low(0, HIGH),
     # Nothing to parse: stubs, meta-packages, compiled-only wheels.
-    "no_python_code": 0,
+    "no_python_code": _low(0, HIGH),
 }
+_UNKNOWN = _low(0, LOW)
+# Points that a finding gets when its context changes the usual severity.
+_BAND = {LOW: (0, 25), MEDIUM: (30, 55), HIGH: (60, 100)}
 INCOMPLETE_SIGNALS = {"incomplete", "unreadable_source", "hash_mismatch"}
 PARTIAL_SIGNALS = {
     "skipped_source",
@@ -73,32 +114,34 @@ PARTIAL_SIGNALS = {
 }
 
 
+def rate(finding: dict) -> Signal:
+    """The severity, confidence and priority of one finding."""
+    signal = SIGNALS.get(finding["check"], _UNKNOWN)
+    severity = finding.get("severity") or signal.severity
+    if severity == signal.severity:
+        return signal
+    lowest, highest = _BAND[severity]
+    return Signal(severity, signal.confidence, min(max(signal.points, lowest), highest))
+
+
 def score_findings(findings: list[dict]) -> dict:
-    """Add up the points for each distinct signal, capped at 100."""
-    types = sorted({finding["check"] for finding in findings})
-    # Generic library operations elsewhere in a distribution do not make a
-    # startup hook itself more suspicious. Preserve the evidence and explain
-    # which low-specificity signals were discounted.
-    hooks = {
-        f.get("file")
-        for f in findings
-        if f["check"] == "install_hook" and f.get("file")
+    """The most serious finding decides. ``score`` ranks packages and is not a sum."""
+    best: dict[str, Signal] = {}
+    for finding in findings:
+        signal = rate(finding)
+        check = finding["check"]
+        if check not in best or signal.points > best[check].points:
+            best[check] = signal
+    ordered = sorted(best.items(), key=lambda item: (-item[1].points, item[0]))
+    top = ordered[0][1] if ordered else _low(0, HIGH)
+    return {
+        "score": top.points,
+        "severity": top.severity,
+        "confidence": top.confidence,
+        "contributions": [
+            {"signal": check, **signal._asdict()} for check, signal in ordered
+        ],
     }
-    related = {f["check"] for f in findings if f.get("file") in hooks}
-    reasons = []
-    for kind in types:
-        contribution = {"signal": kind, "points": WEIGHTS.get(kind, 0)}
-        if (
-            hooks
-            and kind in {"env_access", "dynamic_exec", "encoded_payload"}
-            and kind not in related
-        ):
-            contribution["points"] = 0
-            contribution["reason"] = "Observed only outside install or startup files"
-        reasons.append(contribution)
-    score = min(100, sum(reason["points"] for reason in reasons))
-    severity = "high" if score >= 60 else "medium" if score >= 30 else "low"
-    return {"score": score, "severity": severity, "contributions": reasons}
 
 
 def is_incomplete(findings: list[dict]) -> bool:

@@ -140,7 +140,7 @@ def test_static_download_checks_digest_and_never_executes(tmp_path):
     }
     data = {"info": {}, "urls": [entry]}
     check = StaticAnalysisCheck(Client(data), Session())
-    assert {"install_hook", "dynamic_exec"} <= {f.check for f in check.run("example")}
+    assert {"dynamic_target", "dynamic_exec"} <= {f.check for f in check.run("example")}
     entry["digests"]["sha256"] = "0" * 64
     assert check.run("example")[0].check == "hash_mismatch"
 

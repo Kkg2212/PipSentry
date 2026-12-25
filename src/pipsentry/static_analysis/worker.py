@@ -116,7 +116,7 @@ def _run(target: str, label: str, batch: bytes | None = None) -> Examination:
                 progress = _Progress(completed.stdout)
                 if progress.result is not None:
                     return Examination(
-                        [Finding(**item) for item in progress.result["findings"]],
+                        [_finding(item) for item in progress.result["findings"]],
                         Facts(**progress.result["facts"]),
                     )
                 break
@@ -143,8 +143,14 @@ def _run(target: str, label: str, batch: bytes | None = None) -> Examination:
         for name in skipped.values()
         if name not in known
     ]
-    found = [Finding(**item) for item in progress.findings]
+    found = [_finding(item) for item in progress.findings]
     return Examination([*found, *gaps, Finding("incomplete", problem, label)])
+
+
+def _finding(item: dict) -> Finding:
+    from pipsentry.models import Finding
+
+    return Finding(**{**item, "trace": tuple(item.get("trace", ()))})
 
 
 def _limits() -> None:
@@ -223,7 +229,8 @@ def _source_batch(guard: Guard):
     from pipsentry.static_analysis.patterns import (
         PTH_ROLE,
         _pth_findings,
-        _source_findings,
+        file_findings,
+        support_file,
     )
 
     stream = sys.stdin.buffer
@@ -237,7 +244,9 @@ def _source_batch(guard: Guard):
         def analyse(source=source, name=name, role=role, imports=imports):
             if role == PTH_ROLE:
                 return _pth_findings(source, name)
-            return _source_findings(source, name, role, imports=imports)
+            # Nobody imports a project's own tests and tools in normal use.
+            root = not support_file(name)
+            return file_findings(source, name, role, imports=imports, root=root)
 
         yield from _batch_results(guard(name, analyse), name, imports)
 

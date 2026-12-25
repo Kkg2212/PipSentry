@@ -22,7 +22,19 @@ ENVIRONMENT = "env_access"
 OBFUSCATION = "obfuscation"
 REMOTE_EXEC = "remote_execution"
 IMPORT_EXEC = "import_execution"
+BUILD_COMMAND = "build_command"
 SHELL_DOWNLOAD = "shell_download"
+ENV_TRANSFER = "environment_transfer"
+CREDENTIALS_TRANSFER = "credential_transfer"
+HOST_TRANSFER = "host_transfer"
+DECODED_EXEC = "decoded_execution"
+DROPPED_EXEC = "dropped_execution"
+STARTUP_EXEC = "startup_execution"
+PERSISTENCE = "persistence"
+REVERSE_SHELL = "reverse_shell"
+DYNAMIC_TARGET = "dynamic_target"
+HIDDEN_ENDPOINT = "hidden_endpoint"
+EXFIL_ENDPOINT = "exfil_endpoint"
 
 # What a file does when the package is built, imported or Python starts.
 INSTALL_ROLE = "install"  # setup.py and other build hooks pip runs
@@ -233,6 +245,24 @@ SCRIPT_DECODE = re.compile(
 )
 
 
+# Services whose only use in a package is to collect what is sent to them. A webhook
+# counts only with its identifier and token, not as a template to fill in.
+_CATCHERS = re.compile(
+    r"discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{15,}/[\w-]{30,}"
+    r"|api\.telegram\.org/bot\d{6,}:[\w-]{30,}"
+    r"|hooks\.slack\.com/services/T\w{8,}/B\w{8,}/\w{20,}"
+    r"|\b(?:webhook\.site/[0-9a-f-]{30,}|[\w-]+\.(?:m\.)?pipedream\.net"
+    r"|[\w-]+\.(?:oast\.(?:fun|live|me|online|pro|site)|oastify\.com|interact\.sh"
+    r"|burpcollaborator\.net|requestcatcher\.com|canarytokens\.com|dnslog\.cn"
+    r"|ngrok(?:-free)?\.(?:io|app)|trycloudflare\.com))\b",
+    re.IGNORECASE,
+)
+
+
+def catches_data(text: str) -> bool:
+    return len(text) <= 20_000 and bool(_CATCHERS.search(text))
+
+
 def script_findings(
     content: bytes, filename: str, installed: bool = False
 ) -> Iterator[Finding]:
@@ -342,7 +372,7 @@ def file_role(filename: str) -> str:
     return INSTALL_ROLE if is_install_script(path) else MODULE_ROLE
 
 
-def _support_file(filename: str) -> bool:
+def support_file(filename: str) -> bool:
     """Tests, documentation and maintenance scripts are not imported in use."""
     parts = normalized_path(filename).lower().split("/")
     name = parts[-1]
@@ -386,6 +416,8 @@ def _string_reasons(text: str, pattern: bool = False) -> list[tuple[str, str]]:
     backslash escapes the next character, so ``\\.aws`` is not a folder name.
     """
     reasons = []
+    if "." in text and catches_data(text):
+        reasons.append((EXFIL_ENDPOINT, "Holds the full address of a data collector"))
     value = text.lower().replace("\\", "/")
     if len(text) <= 4096 and (pattern or _REGEX_SYNTAX.search(text)):
         value = "" if pattern else text.lower().replace("\\", "")
@@ -423,56 +455,31 @@ def _parse(source: bytes, filename: str) -> ast.AST:
         return ast.parse(source, filename=filename)
 
 
-def _main_guard(test: ast.expr) -> bool:
-    """``if __name__ == "__main__":`` runs only when the file is executed.
-
-    So does ``if cond and __name__ == "__main__":``, whatever ``cond`` is.
-    """
-    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
-        return any(_main_guard(value) for value in test.values)
-    if not (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.Eq)
-    ):
-        return False
-    sides = [test.left, test.comparators[0]]
-    names = {side.id for side in sides if isinstance(side, ast.Name)}
-    values = {side.value for side in sides if isinstance(side, ast.Constant)}
-    return names == {"__name__"} and values == {"__main__"}
-
-
 # Shared marker nodes (Load, Add, Eq...) that no check looks at.
 _SKIPPED_FIELDS = frozenset({"ctx", "op", "ops"})
 _DECODE, _TRANSFER = 1, 2
 
 
-def _index(tree: ast.AST) -> tuple[list, dict[int, int], set[int], dict[int, int]]:
-    """Every node in ``ast.walk`` order, its function scope and its parent, plus
-    the nodes that wait to be called.
+def _index(tree: ast.AST) -> tuple[list, dict[int, int], dict[int, int]]:
+    """Every node in ``ast.walk`` order, its function scope and its parent.
 
-    Module and class bodies run on import. Function and lambda bodies, and
-    ``__main__`` blocks, do not. One pass, extending the list it reads, replaces
-    the separate tree walks each check would otherwise make.
+    One pass, extending the list it reads, replaces the separate tree walks each
+    check would otherwise make.
     """
     nodes = [tree]
     scopes = {id(tree): id(tree)}
     parents: dict[int, int] = {}
-    deferred: set[int] = set()
     position = 0
     while position < len(nodes):
         node = nodes[position]
         position += 1
         key = id(node)
         scope = scopes[key]
-        later = key in deferred
         inner = None
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             # Decorators and default values run when the definition runs.
             body = node.body if isinstance(node.body, list) else [node.body]
             inner, inner_scope = {id(item) for item in body}, key
-        elif isinstance(node, ast.If) and _main_guard(node.test):
-            inner, inner_scope = {id(item) for item in node.body}, scope
         for field in node._fields:
             if field in _SKIPPED_FIELDS:
                 continue
@@ -489,12 +496,9 @@ def _index(tree: ast.AST) -> tuple[list, dict[int, int], set[int], dict[int, int
                 parents[child_key] = key
                 if inner and child_key in inner:
                     scopes[child_key] = inner_scope
-                    deferred.add(child_key)
                 else:
                     scopes[child_key] = scope
-                    if later:
-                        deferred.add(child_key)
-    return nodes, scopes, deferred, parents
+    return nodes, scopes, parents
 
 
 def _bindings(nodes: list) -> list[tuple[ast.Name, ast.expr]]:
@@ -527,8 +531,49 @@ def _literal_code(node: ast.Call, name: str) -> bytes | None:
 
 
 def analyze_source(source: bytes, filename: str) -> list[Finding]:
-    """Find suspicious calls, names and strings in one Python file."""
-    return list(_source_findings(source, filename))
+    """Find suspicious calls, names, strings and data flow in one Python file."""
+    return list(file_findings(source, filename, file_role(filename)))
+
+
+def file_findings(
+    source: bytes,
+    filename: str,
+    role: str,
+    *,
+    imports: dict[str, int] | None = None,
+    root: bool = True,
+) -> Iterator[Finding]:
+    """Local evidence, then behaviour followed inside this one file.
+
+    ``root`` says that importing the file is normal use, so its body runs unasked.
+    """
+    from pipsentry.static_analysis.flow import analyze_program
+
+    local = list(_source_findings(source, filename, role, imports=imports))
+    yield from local
+    if any(f.check == "unreadable_source" for f in local) or role == PTH_ROLE:
+        return
+    path = archive_relative(filename) if role != MODULE_ROLE else "module.py"
+    build = role in (INSTALL_ROLE, BACKEND_ROLE)
+    found = analyze_program(
+        {path: source},
+        wheel=not build,
+        names={path: filename},
+        install=[path] if build else [],
+        scripts=[path] if role == SCRIPT_ROLE else [],
+        roots=None if root else [],
+    )
+    seen = {(f.check, f.line) for f in local}
+    lines = source.decode("utf-8", "replace").splitlines()
+    for item in found:
+        if (item.check, item.line) not in seen:
+            yield with_snippet(item, lines)
+
+
+def with_snippet(finding: Finding, lines: list[str]) -> Finding:
+    if not finding.line or finding.line > len(lines):
+        return finding
+    return replace(finding, snippet=lines[finding.line - 1][:400].strip()[:200])
 
 
 def _source_findings(
@@ -564,8 +609,7 @@ def _source_findings(
     # Build backends exist to run build code, so exec alone is not a hook there.
     install = role in (INSTALL_ROLE, BACKEND_ROLE)
     startup = role in (STARTUP_ROLE, PTH_ROLE)
-    runtime = role == MODULE_ROLE and not _support_file(filename)
-    nodes, scopes, deferred, parents = _index(tree)
+    nodes, scopes, parents = _index(tree)
     lines = None
     docstrings = set()
     stars: list[str] = []
@@ -781,7 +825,7 @@ def _source_findings(
                 name.startswith(INSTALL_CALL_PREFIXES) or name in INSTALL_CALLS
             ):
                 reasons.append(
-                    (INSTALL_HOOK, "Network or process call in a build script")
+                    (BUILD_COMMAND, "Network or process call in a build script")
                 )
             if network and bulk_environment(node):
                 reasons.append(
@@ -806,21 +850,6 @@ def _source_findings(
                     )
             if name in EXEC_CALLS:
                 reasons.append((DYNAMIC_EXEC, "Dynamic code execution or compilation"))
-                if role == INSTALL_ROLE and literal is None:
-                    reasons.append(
-                        (INSTALL_HOOK, "Dynamic code execution in a build script")
-                    )
-            if (
-                runtime
-                and id(node) not in deferred
-                and (is_transfer(name) or is_process(name))
-            ):
-                reasons.append(
-                    (
-                        IMPORT_EXEC,
-                        "Network or process call runs when the module is imported",
-                    )
-                )
             # getattr(os, "environ") is a call that returns os.environ.
             if name in ENV_CALLS or resolved(node) == "os.environ":
                 reasons.append((ENVIRONMENT, "Reads an environment variable"))
@@ -877,6 +906,29 @@ def _source_findings(
             yield replace(item, line=line, snippet=snippet)
 
 
+# The exact text that setuptools writes for namespace packages and for its own
+# distutils replacement. Only the package names in it vary.
+_PARTS = r"\('[\w']+(?:, ?'\w+')*,?\)"
+GENERATED_PTH = re.compile(
+    r"import sys, ?types, ?os; ?(?:has_mfs = sys\.version_info > \(3, 5\); ?)?"
+    r"p = os\.path\.join\((?:sys\._getframe\(1\)\.f_locals\['sitedir'\]|root), "
+    r"\*" + _PARTS + r"\); ?"
+    r"(?:importlib = has_mfs and __import__\('importlib\.util'\); ?"
+    r"has_mfs and __import__\('importlib\.machinery'\); ?"
+    r"m = has_mfs and sys\.modules\.setdefault\('[\w.]+', "
+    r"importlib\.util\.module_from_spec\(importlib\.machinery\.PathFinder\.find_spec"
+    r"\('[\w.]+', \[os\.path\.dirname\(p\)\]\)\)\); ?m = m or |"
+    r"ie = os\.path\.exists\(os\.path\.join\(p, ?'__init__\.py'\)\); ?m = not ie and )"
+    r"sys\.modules\.setdefault\('[\w.]+', types\.ModuleType\('[\w.]+'\)\); ?"
+    r"mp = \(m or \[\]\) and m\.__dict__\.setdefault\('__path__', ?\[\]\); ?"
+    r"\(p not in mp\) and mp\.append\(p\)"
+    r"(?:; ?m and setattr\(sys\.modules\['[\w.]+'\], '\w+', m\))?"
+    r"|import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
+    r"enabled = os\.environ\.get\(var, '(?:local|stdlib)'\) == 'local'; "
+    r"enabled and __import__\('_distutils_hack'\)(?:\.add_shim\(\))?;?\s*"
+)
+
+
 def analyze_pth(content: bytes, filename: str) -> list[Finding]:
     """Report executable startup lines without running any of them."""
     return list(_pth_findings(content, filename))
@@ -891,12 +943,16 @@ def _pth_findings(content: bytes, filename: str) -> Iterator[Finding]:
             # Python 3.15 strips each line first, so an indented import also runs.
             line = line.strip()
             if line.startswith(("import ", "import\t")):
+                generated = GENERATED_PTH.fullmatch(line)
                 yield Finding(
                     INSTALL_HOOK,
-                    "Executable .pth line runs code at Python startup",
+                    "Startup line that setuptools generates"
+                    if generated
+                    else "Executable .pth line runs code at Python startup",
                     filename,
                     number,
                     line[:200].strip(),
+                    severity="low" if generated else "",
                 )
                 # Python evaluates each executable .pth line separately.
                 if "(" in line:

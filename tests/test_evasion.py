@@ -169,18 +169,27 @@ def _write(tmp_path, data):
     return path
 
 
-def test_import_time_calls_only_count_for_importable_modules(tmp_path):
+def test_import_time_calls_only_count_where_the_import_reaches(tmp_path):
     code = b"import subprocess\nsubprocess.run(['echo', 'harmless fixture'])\n"
-    members = [
-        member("p-1.0/pkg/__init__.py", b""),
-        member("p-1.0/pkg/run.py", code),
-        member("p-1.0/vendor/tool-1.2/release.py", code),
-        member("p-1.0/third_party/lib/bot/env.py", code),
-        member("p-1.0/pkg/tests/test_cli.py", code),
-    ]
-    found = analyzer.analyze_tar(_write(tmp_path, gzip.compress(tar_bytes(*members))))
-    assert {f.file for f in found if f.check == "import_execution"} == {
-        "p-1.0/pkg/run.py"
+    places = ["pkg/run.py", "vendor/tool-1.2/release.py", "pkg/tests/test_cli.py"]
+
+    def calls(init):
+        members = [member("p-1.0/pkg/__init__.py", init)]
+        members += [member(f"p-1.0/{place}", code) for place in places]
+        archive = _write(tmp_path, gzip.compress(tar_bytes(*members)))
+        found = analyzer.analyze_tar(archive)
+        return {
+            f.file.removeprefix("p-1.0/"): (f.severity, f.context)
+            for f in found
+            if f.check == "import_execution"
+        }
+
+    alone = ("low", "module")
+    assert calls(b"") == dict.fromkeys(places, alone)
+    reached = calls(b"from .tests import test_cli\n")
+    assert reached == {
+        **dict.fromkeys(places, alone),
+        "pkg/tests/test_cli.py": ("medium", "import"),
     }
 
 

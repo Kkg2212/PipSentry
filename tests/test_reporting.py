@@ -21,7 +21,7 @@ def test_empty_scan_says_nothing_was_found(capsys):
 
 def test_score_is_capped_and_repeated_signal_counts_once():
     assert score_findings([finding("typosquat"), finding("typosquat")])["score"] == 45
-    assert score_findings([finding("typosquat"), finding("missing")])["score"] == 100
+    assert score_findings([finding("typosquat"), finding("missing")])["score"] == 70
     assert score_findings([finding("incomplete")])["score"] == 0
 
 

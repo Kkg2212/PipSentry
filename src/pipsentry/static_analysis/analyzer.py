@@ -35,7 +35,6 @@ from pipsentry.static_analysis.facts import (
 from pipsentry.static_analysis.patterns import (
     BACKEND_ROLE,
     DATA_ROLE,
-    IMPORT_EXEC,
     INSTALL_HOOK,
     INSTALL_ROLE,
     INSTALL_SCRIPTS,
@@ -51,6 +50,7 @@ from pipsentry.static_analysis.patterns import (
     archive_relative,
     normalized_path,
     script_findings,
+    with_snippet,
 )
 from pipsentry.static_analysis.worker import examine_archive as inspect_archive
 
@@ -537,6 +537,70 @@ def _tar_scripts(path: Path) -> BuildScripts:
     return NO_SCRIPTS
 
 
+FLOW_LABEL = "Behaviour across files"
+# All of a package's source is kept while the archive is read. Bigger ones are rare.
+MAX_PROGRAM = 128 * 1024 * 1024
+
+
+class _Program:
+    """The Python source of one archive, by the path it is installed at."""
+
+    def __init__(self, wheel: bool):
+        self.wheel, self.size, self.dropped = wheel, 0, 0
+        self.files: dict[str, bytes] = {}
+        self.names: dict[str, str] = {}
+        self.install: list[str] = []
+        self.scripts: list[str] = []
+
+    def add(self, path: str, name: str, role: str, content: bytes) -> None:
+        self.size += len(content)
+        if self.size > MAX_PROGRAM:
+            self.dropped += 1
+            return
+        relative = archive_relative(path)
+        where = _wheel_install_path(relative) if self.wheel else relative
+        if role == PTH_ROLE:
+            where = posixpath.basename(path)
+        elif where is None:
+            where = relative
+            if "/scripts/" in relative:
+                self.scripts.append(where)
+        if role in (INSTALL_ROLE, BACKEND_ROLE):
+            self.install.append(where)
+        self.files[where] = content
+        self.names[where] = name
+
+    def findings(self, facts: Facts) -> Iterator[Finding]:
+        from pipsentry.static_analysis.flow import analyze_program
+
+        if self.dropped:
+            yield Finding(
+                "incomplete",
+                f"{self.dropped} files were left out when following behaviour: the "
+                "package has too much source.",
+            )
+        commands = [
+            entry.partition("[")[0].strip()
+            for group in ("console_scripts", "gui_scripts")
+            for entry in facts.entry_points.get(group, {}).values()
+        ]
+        shown = {name: path for path, name in self.names.items()}
+        lines: dict[str, list[str]] = {}
+        for finding in analyze_program(
+            self.files,
+            wheel=self.wheel,
+            names=self.names,
+            install=self.install,
+            startup=facts.startup,
+            commands=commands,
+            scripts=self.scripts,
+        ):
+            path = shown.get(finding.file or "")
+            if path is not None and path not in lines:
+                lines[path] = self.files[path].decode("utf-8", "replace").splitlines()
+            yield with_snippet(finding, lines[path]) if path else finding
+
+
 def _call(name: str, analyse: Callable[[], Iterable[Finding]]) -> list[Finding]:
     """How files are analysed outside the worker process: directly."""
     return list(analyse())
@@ -734,14 +798,15 @@ def _inspect_files(
     findings: list[Finding] = []
     counts: dict[str, int] = {}
     unreadable: list[Finding] = []
+    unreadable_paths: list[str] = []
     blocking = False
     sources = total = 0
     seen = set()
     inspected = set()
     packages = set()
     links: list[tuple[str, str, _Link]] = []
-    # Held until every __init__.py is known, then kept only for importable files.
-    import_time: list[Finding] = []
+    # Installed path -> source and shown path, for following behaviour across files.
+    program = _Program(wheel)
     unsafe = None
     duplicate = None
     facts = Facts() if facts is None else facts
@@ -818,23 +883,14 @@ def _inspect_files(
                 continue
             sources += 1
             inspected.add(path)
+            program.add(path, name, role, content)
             for finding in guard(name, partial(_source_findings, content, name, role)):
                 if finding.check == "unreadable_source":
                     counts["unreadable_source"] = counts.get("unreadable_source", 0) + 1
                     blocking |= role in (INSTALL_ROLE, BACKEND_ROLE, STARTUP_ROLE)
+                    unreadable_paths.append(path)
                     if len(unreadable) < MAX_EXAMPLES:
                         unreadable.append(finding)
-                elif finding.check == IMPORT_EXEC:
-                    if len(import_time) < 10 * MAX_EXAMPLES:
-                        import_time.append(finding)
-                    elif not counts.get("incomplete"):
-                        keep(
-                            Finding(
-                                "incomplete",
-                                "Import-time evidence limit exceeded.",
-                                name,
-                            )
-                        )
                 else:
                     keep(finding)
     except _LimitExceeded as exc:
@@ -857,8 +913,15 @@ def _inspect_files(
                 "incomplete", f"Could not read archive member ({type(exc).__name__})"
             )
         )
-    for finding in import_time:
-        if _importable(normalized_path(finding.file or ""), wheel, packages):
+    local = {(f.check, f.file, f.line): i for i, f in enumerate(findings)}
+    for finding in guard(FLOW_LABEL, partial(program.findings, facts)):
+        # The followed version of the same evidence knows when the code runs.
+        known = local.get((finding.check, finding.file, finding.line))
+        if finding.check == "unreadable_source":
+            blocking = True
+        elif known is not None:
+            findings[known] = finding
+        else:
             keep(finding)
     for name, path, link in links:
         # A link to inspected code is fine, unless pip gives it a special role:
@@ -896,8 +959,10 @@ def _inspect_files(
         keep(finding)
     unreadable_count = counts.pop("unreadable_source", 0)
     if unreadable_count:
-        # A small number of broken fixtures should not block a large package.
-        blocking |= unreadable_count > sources * MAX_UNREADABLE_SHARE
+        # A small number of broken fixtures should not block a large package, and
+        # source archives carry parser tests and templates that are never installed.
+        installed = sum(_importable(p, wheel, packages) for p in unreadable_paths)
+        blocking |= installed > sources * MAX_UNREADABLE_SHARE
         check = "unreadable_source" if blocking else "skipped_source"
         counts[check] = unreadable_count
         findings.extend(replace(f, check=check) for f in unreadable)

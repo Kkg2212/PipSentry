@@ -1,0 +1,464 @@
+"""What the flow analysis reports, and how serious it is in each context.
+
+A behaviour chain (data from a sensitive or remote source that reaches a dangerous
+place) in code that runs unasked is high. One dangerous call without a chain is a
+reason to look. The same things in code that waits for the user are ordinary for many
+packages, so they are low or medium.
+"""
+
+from __future__ import annotations
+
+import ast
+import posixpath
+import re
+import shlex
+from typing import TYPE_CHECKING
+
+from pipsentry.models import Finding
+from pipsentry.static_analysis.patterns import (
+    CREDENTIAL_PARTS,
+    CREDENTIALS_TRANSFER,
+    DECODED_EXEC,
+    DROPPED_EXEC,
+    DYNAMIC_TARGET,
+    ENV_TRANSFER,
+    EXFIL_ENDPOINT,
+    HIDDEN_ENDPOINT,
+    HOST_TRANSFER,
+    IMPORT_EXEC,
+    INSTALL_HOOK,
+    PERSISTENCE,
+    REMOTE_EXEC,
+    REVERSE_SHELL,
+    SENSITIVE_SUBSTRINGS,
+    SHELL_DOWNLOAD_COMMAND,
+    STARTUP_EXEC,
+    catches_data,
+)
+from pipsentry.static_analysis.values import HOLE, Seq, Taints, Value, each, text, words
+
+if TYPE_CHECKING:
+    from pipsentry.static_analysis.flow import Flow, Frame
+
+LOW, MEDIUM, HIGH = "low", "medium", "high"
+_RANK = {"": 0, LOW: 1, MEDIUM: 2, HIGH: 3}
+# Code in these contexts runs without the user asking for it.
+AUTOMATIC = frozenset({"install", "startup", "import"})
+# "command": an installed command. "module": importing a module that the package's own
+# top-level import does not reach. "deferred": a function that nothing here calls.
+_BASE = {
+    "install": (INSTALL_HOOK, MEDIUM, "while the package is built"),
+    "startup": (STARTUP_EXEC, HIGH, "each time Python starts"),
+    "import": (IMPORT_EXEC, MEDIUM, "when the package is imported"),
+    "module": (IMPORT_EXEC, LOW, "when this module is imported on its own"),
+}
+_PLAIN = frozenset(check for check, _, _ in _BASE.values())
+_WHEN = {
+    **{context: when for context, (_, _, when) in _BASE.items()},
+    "command": "when an installed command is used",
+    "deferred": "when this function is called",
+}
+MAX_FINDINGS = 400
+MAX_TRACE = 12
+
+# Programs that only compile, or only report something about this machine.
+_BUILD_TOOLS = words(
+    """
+    gcc g++ cc c++ clang clang++ cl cpp ld ar ranlib lipo otool
+    install_name_tool strip make gmake nmake ninja cmake meson autoconf automake
+    autoreconf libtool configure pkg-config pkgconf cargo rustc rustup go swig
+    cython bison flex yacc protoc nasm yasm llvm-config python-config pg_config
+    mysql_config xslt-config xml2-config curl-config sdl2-config nc-config gdal-
+    config geos-config krb5-config net-snmp-config nvcc patch node-gyp
+    """
+)
+_QUERIES = words(
+    """
+    uname ldconfig lsb_release sw_vers xcrun xcode-select getconf which where
+    tput stty locale ldd sysctl arch hostnamectl dpkg-architecture dpkg-query
+    file
+    """
+)
+_GIT_QUERIES = words(
+    """
+    describe rev-parse log show status ls-files rev-list diff tag branch config
+    archive symbolic-ref cat-file --version version
+    """
+)
+_SHELL_SYNTAX = re.compile(r"[;&|`<>\n]|\$\(")
+_NETWORK_TOOLS = re.compile(
+    r"\b(?:curl|wget|nc|ncat|netcat|socat|nslookup|dig|ping|scp|sftp|ftp|powershell|pwsh|"
+    r"invoke-webrequest|invoke-restmethod|certutil|bitsadmin)\b",
+    re.IGNORECASE,
+)
+# One command that stores a download and starts it, or that hides what it runs.
+_DROPPER = re.compile(
+    r"\b(?:curl|wget|invoke-webrequest|iwr|start-bitstransfer|bitsadmin|certutil)\b"
+    r"[\s\S]{4,600}?(?:&&|;|\||\n)[\s\S]{0,300}?"
+    r"(?:\bchmod\s+(?:\+x|[0-7]*[157][0-7]*)|\bstart\b|\bstart-process\b|\bpython[0-9.]*\s|"
+    r"\b(?:ba|z|da)?sh\s+\S|&&\s*(?:nohup\s+)?\.?/\S)"
+    r"|/dev/tcp/"
+    r"|\b(?:nc|ncat)\b[^\n]{0,80}\s-(?:e|c)\s"
+    r"|\bpowershell(?:\.exe)?\b[^\n]{0,300}(?:-w(?:indowstyle)?\s+hidden|downloadfile|"
+    r"downloadstring|frombase64string)"
+    r"|\b(?:mshta|regsvr32|rundll32)(?:\.exe)?\b[^\n]{0,200}https?:",
+    re.IGNORECASE,
+)
+_PERSIST_COMMAND = re.compile(
+    r"\bschtasks(?:\.exe)?\s[^\n]*/create|\bcrontab\s+(?:-(?!l)|\S*/)|\blaunchctl\s+load|"
+    r"\bsystemctl\s[^\n]*\benable\b|\breg(?:\.exe)?\s+add\b[^\n]*currentversion.run",
+    re.IGNORECASE,
+)
+_PERSIST_PATH = re.compile(
+    r"/\.(?:bashrc|bash_profile|bash_login|zshrc|zprofile|zshenv|profile)$"
+    r"|\.ssh/authorized_keys|/launchagents/|/launchdaemons/|^/etc/cron|/var/spool/cron"
+    r"|start menu/programs/startup|\.config/autostart|\.config/systemd/user/"
+    r"|^/etc/(?:rc\.local|systemd/system|init\.d|profile\.d|ld\.so\.preload)"
+    r"|(?:site|dist)[-_.]?packages.*\.(?:pth|start)$"
+    r"|(?:site|user)customize\.py$",
+    re.IGNORECASE,
+)
+_RUN_KEY = re.compile(r"currentversion[/\\]+run", re.IGNORECASE)
+# Kinds of data worth telling the reader about, with the words to use.
+_NAMES = {
+    "environment": "the whole process environment",
+    "credential": "the content of a credential file",
+    "secret": "a secret from the environment",
+    "host": "the user or host name",
+}
+
+
+class Rules:
+    def __init__(self, flow: Flow):
+        self.flow = flow
+        self.found: dict[tuple, Finding] = {}
+        self.reached_unread: set[str] = set()
+
+    @property
+    def automatic(self) -> bool:
+        return self.flow.context in AUTOMATIC
+
+    def level(self, automatic: str, module: str, deferred: str) -> str:
+        if self.automatic:
+            return automatic
+        return module if self.flow.context == "module" else deferred
+
+    def report(
+        self, check: str, reason: str, severity: str, frame: Frame, node: ast.AST
+    ) -> None:
+        """Keep the most serious context for each place and kind of finding."""
+        if not severity:
+            return
+        path, line = self.flow.place(frame, node)
+        # One process or network call is one finding, in its most serious context.
+        kind = "" if check in _PLAIN else check
+        key = kind, path, line
+        old = self.found.get(key)
+        if old is not None and _RANK[old.severity] >= _RANK[severity]:
+            return
+        if old is None and len(self.found) >= MAX_FINDINGS:
+            return
+        context = self.flow.context
+        trace = [step for step in self.flow.stack if not step.endswith(":0")]
+        self.found[key] = Finding(
+            check,
+            f"{reason} {_WHEN[context]}",
+            path,
+            line or None,
+            None,
+            severity=severity,
+            context=context,
+            trace=tuple(trace[-MAX_TRACE:]),
+        )
+
+    def results(self) -> list[Finding]:
+        order = {HIGH: 0, MEDIUM: 1, LOW: 2}
+        return sorted(
+            self.found.values(),
+            key=lambda f: (order[f.severity], f.file or "", f.line or 0, f.check),
+        )
+
+    def base(self, frame: Frame, node, what: str, severity: str = "") -> None:
+        """A process or network call with nothing else known against it."""
+        if self.flow.context in _BASE:
+            check, usual, _ = _BASE[self.flow.context]
+            self.report(check, what, severity or usual, frame, node)
+
+    # Sources
+
+    @staticmethod
+    def is_credential(path: str) -> bool:
+        lowered = path.lower().replace("\\", "/")
+        if lowered.endswith((".pub", "known_hosts", "/config")):
+            return False
+        return not CREDENTIAL_PARTS.isdisjoint(lowered.split("/")) or any(
+            part in lowered for part in SENSITIVE_SUBSTRINGS[:3]
+        )
+
+    # Sinks
+
+    def sensitive(self, taints: Taints, frame: Frame, node, where: str) -> bool:
+        """Data about the user or machine that leaves it."""
+        flows = (
+            ("environment", ENV_TRANSFER, (HIGH, HIGH, HIGH)),
+            ("credential", CREDENTIALS_TRANSFER, (HIGH, MEDIUM, MEDIUM)),
+            ("secret", CREDENTIALS_TRANSFER, (HIGH, MEDIUM, "")),
+            ("host", HOST_TRANSFER, (HIGH, LOW, "")),
+        )
+        for kind, check, levels in flows:
+            severity = self.level(*levels)
+            if kind in taints and severity:
+                self.report(
+                    check, f"{where} receives {_NAMES[kind]}", severity, frame, node
+                )
+                return True
+        return False
+
+    def network(self, name: str, args, kwargs, frame: Frame, node) -> Value:
+        flow = self.flow
+        values = [*args, *kwargs.values()]
+        taints = flow.all_taints(values)
+        target = " ".join(text(v) for v in values[:4])
+        result = Value(
+            sym=f"‹{name}@{getattr(node, 'lineno', 0)}›",
+            taints={**taints, "downloaded": flow.origin(frame, node)},
+        )
+        if name.startswith("socket.get"):
+            alone = values and all(
+                option.sym.startswith("‹socket.get") for option in each(values[0])
+            )
+            if alone or not values:
+                return Value()  # Looking up this computer's own name.
+        if name.startswith("socket."):
+            result.taints["socket"] = result.taints["downloaded"]
+        if not self.sensitive(taints, frame, node, "A network call"):
+            address = flow.taints(args[0]) if args else {}
+            if "decoded" in address:
+                self.report(
+                    HIDDEN_ENDPOINT,
+                    "A network call uses an address that was stored encoded",
+                    self.level(HIGH, MEDIUM, LOW),
+                    frame,
+                    node,
+                )
+            elif catches_data(target):
+                self.report(
+                    EXFIL_ENDPOINT,
+                    "A network call contacts a chat webhook or request-capture service",
+                    self.level(HIGH, MEDIUM, MEDIUM),
+                    frame,
+                    node,
+                )
+        self.base(frame, node, "Network call runs")
+        return result
+
+    def command(self, value: Value) -> tuple[str, list[str]]:
+        """The text of a command and, where it can be told, its arguments."""
+        ref = value.ref
+        if isinstance(ref, Seq):
+            parts = [text(item) or "‹?›" for item in ref.items[:200]]
+            return " ".join(parts), parts
+        whole = text(value)
+        try:
+            return whole, shlex.split(whole[:4000], posix=True)
+        except ValueError:
+            return whole, whole.split()
+
+    def process(self, name: str, args, kwargs, frame: Frame, node) -> Value:
+        flow = self.flow
+        used = {k: v for k, v in kwargs.items() if k not in ("env", "cwd")}
+        command = (
+            args[0] if args else kwargs.get("args", kwargs.get("command", Value()))
+        )
+        taints = flow.all_taints([*args, *used.values()])
+        outcome = Value(
+            sym=f"‹{name}@{getattr(node, 'lineno', 0)}›",
+            taints={"host": flow.origin(frame, node)} if self.automatic else {},
+        )
+        if name.startswith(("os.exec", "os.spawn", "os.posix_spawn")):
+            command = Value(ref=Seq(args[1:] if name.startswith("os.spawn") else args))
+        ordinary = bool(each(command))
+        for option in each(command):
+            whole, argv = self.command(option)
+            taints.update(self.stored(whole, argv))
+            if self.follow(argv, option, frame, node):
+                continue
+            ordinary &= self.ordinary(whole, argv)
+            self.shell(whole, frame, node)
+        chained = False
+        for kind, check, verb in (
+            ("downloaded", REMOTE_EXEC, "Downloaded"),
+            ("decoded", DECODED_EXEC, "Decoded"),
+        ):
+            if kind in taints:
+                stored = taints[kind].startswith("file:")
+                self.report(
+                    DROPPED_EXEC if stored else check,
+                    f"{verb} data is {'saved to disk and run' if stored else 'run as a command'}",
+                    self.level(HIGH, MEDIUM, MEDIUM if stored else LOW),
+                    frame,
+                    node,
+                )
+                chained = True
+        if (
+            "socket"
+            in flow.all_taints(
+                [v for k, v in kwargs.items() if k in ("stdin", "stdout", "stderr")]
+            )
+            or "redirected" in frame.marks
+        ):
+            self.report(
+                REVERSE_SHELL,
+                "A process is given a network connection as its input or output",
+                HIGH,
+                frame,
+                node,
+            )
+        whole, _ = self.command(command)
+        if _NETWORK_TOOLS.search(whole):
+            chained |= self.sensitive(taints, frame, node, "A network command")
+        if ordinary and not chained:
+            self.base(frame, node, "Build tool or system query runs", LOW)
+        else:
+            self.base(frame, node, "Process starts")
+        return outcome
+
+    def stored(self, whole: str, argv: list[str]) -> Taints:
+        """What was written earlier to a file that this command names."""
+        found: Taints = {}
+        for path, taints in self.flow.written.items():
+            if len(HOLE.sub("", path)) + 3 * path.count("‹") < 3:
+                continue
+            if path in whole or any(
+                part.startswith(path + "/") or posixpath.normpath(part or ".") == path
+                for part in argv
+            ):
+                found.update({kind: "file:" + where for kind, where in taints.items()})
+        return found
+
+    def ordinary(self, whole: str, argv: list[str]) -> bool:
+        """A compiler or a question about this machine, and nothing chained to it."""
+        plain = re.sub(r"\s2>\s?(?:&1|/dev/null)", " ", HOLE.sub("", whole))
+        if not argv or _SHELL_SYNTAX.search(plain):
+            return False
+        program = argv[0].replace("\\", "/").rpartition("/")[2].lower()
+        program = program.removesuffix(".exe").removesuffix(".cmd")
+        if program == "git":
+            words = [a for a in argv[1:] if not a.startswith("-") or a == "--version"]
+            skip = 1 if "-C" in argv or "-c" in argv else 0
+            return bool(words[skip:]) and words[skip] in _GIT_QUERIES
+        if program in _QUERIES:
+            return True
+        versioned = re.sub(r"-?[0-9.]+$", "", program)
+        tool = versioned in _BUILD_TOOLS or versioned.endswith(("-config", "_config"))
+        return self.flow.context != "import" and tool
+
+    def follow(self, argv: list[str], command: Value, frame: Frame, node) -> bool:
+        """``python FILE`` and ``python -c CODE`` run code that can be read here."""
+        if len(argv) < 2 or not re.search(
+            r"sys\.executable|(?:^|/)python[0-9.]*(?:\.exe)?$", argv[0]
+        ):
+            return False
+        items = command.ref.items if isinstance(command.ref, Seq) else None
+        if argv[1] == "-c" and len(argv) > 2:
+            code = items[2] if items and len(items) > 2 else Value(argv[2])
+            if code.known and "decoded" not in self.flow.taints(code):
+                self.flow.execute(code, frame, node)
+                return True
+            return False
+        return self.flow.run_file(Value(argv[1]), frame, node) is not None
+
+    def shell(self, whole: str, frame: Frame, node) -> None:
+        if len(whole) > 20_000:
+            whole = whole[:20_000]
+        plain = whole.replace("‹", " ").replace("›", " ")
+        if SHELL_DOWNLOAD_COMMAND.search(plain) or _DROPPER.search(plain):
+            self.report(
+                REMOTE_EXEC,
+                "A shell command downloads or unpacks code and runs it",
+                self.level(HIGH, MEDIUM, LOW),
+                frame,
+                node,
+            )
+        if _PERSIST_COMMAND.search(plain):
+            self.persists(frame, node)
+
+    def persists(self, frame: Frame, node) -> None:
+        self.report(
+            PERSISTENCE,
+            "Code is added to a place that runs at login or startup",
+            self.level(HIGH, MEDIUM, LOW),
+            frame,
+            node,
+        )
+
+    def write(self, path: str, taints: Taints, frame: Frame, node) -> None:
+        if _PERSIST_PATH.search(path.replace("\\", "/")):
+            self.persists(frame, node)
+
+    def registry(self, name: str, args, frame: Frame, node) -> None:
+        texts = " ".join(text(a) for a in args)
+        if name.startswith("winreg.SetValue") and _RUN_KEY.search(texts):
+            self.persists(frame, node)
+
+    def redirect(self, taints: Taints, frame: Frame, node) -> None:
+        """os.dup2(socket, 0): the next process talks to the network."""
+        if "socket" in taints:
+            frame.marks.add("redirected")
+
+    def executes(self, taints: Taints, frame: Frame, node) -> bool:
+        """``exec`` of data. True if where it came from is already reported."""
+        if "downloaded" in taints:
+            self.report(
+                REMOTE_EXEC,
+                "Downloaded data is run as Python code",
+                self.level(HIGH, HIGH, HIGH),
+                frame,
+                node,
+            )
+            return True
+        if "decoded" in taints or "scrambled" in taints:
+            self.report(
+                DECODED_EXEC,
+                "Code that was stored encoded is decoded and run",
+                HIGH,
+                frame,
+                node,
+            )
+            return True
+        return False
+
+    def unresolved(self, what: str, frame: Frame, node) -> None:
+        self.report(
+            DYNAMIC_TARGET,
+            "Code that could not be worked out is run"
+            if what == "code"
+            else f"A call to an unknown {what} happens",
+            self.level(MEDIUM, LOW, ""),
+            frame,
+            node,
+        )
+
+    def runs_file(self, path: str, frame: Frame, node) -> None:
+        taints = self.stored(path, [path])
+        if not self.executes(taints, frame, node):
+            self.report(
+                DYNAMIC_TARGET,
+                "A file that is not known Python source is run as Python code",
+                self.level(MEDIUM, LOW, ""),
+                frame,
+                node,
+            )
+
+    def native_call(self, name: str, values: list[Value], frame: Frame, node) -> None:
+        taints = self.flow.all_taints(values)
+        for kind, check in (("downloaded", REMOTE_EXEC), ("decoded", DECODED_EXEC)):
+            if kind in taints:
+                self.report(
+                    check,
+                    f"{kind.capitalize()} data is passed to native memory functions",
+                    self.level(HIGH, MEDIUM, MEDIUM),
+                    frame,
+                    node,
+                )
+                return

@@ -139,8 +139,8 @@ def test_shell_words_alone_are_not_downloads(code):
 )
 def test_network_or_process_call_on_import(code):
     assert "import_execution" in signals(code)
-    assert "import_execution" not in signals(code, "pkg/tests/test_mod.py")
-    assert "import_execution" not in signals(code, "docs/conf.py")
+    # A folder name proves nothing: malware can live in "tests" as well.
+    assert "import_execution" in signals(code, "pkg/tests/test_mod.py")
 
 
 @pytest.mark.parametrize(
