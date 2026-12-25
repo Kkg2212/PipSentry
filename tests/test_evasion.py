@@ -268,3 +268,23 @@ def test_case_insensitive_startup_modules_and_hooks(tmp_path):
         "sample.whl/SITECUSTOMIZE.PY",
         "sample.whl/a.PTH",
     }
+
+
+@pytest.mark.parametrize("change", ["header", "after the end", "cut"])
+def test_tar_data_that_python_skips_is_a_gap(tmp_path, change):
+    """uv reads tar files with another library, which may go on where Python stops."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name in ("a.py", "b.py"):
+            member = tarfile.TarInfo(f"demo-1.0/demo/{name}")
+            member.size = 6
+            archive.addfile(member, io.BytesIO(b"X = 1\n"))
+    data = bytearray(buffer.getvalue())
+    if change == "header":
+        data[1024 + 150] ^= 1  # The checksum of the second entry.
+    elif change == "after the end":
+        data += data[:1024]
+    packed = gzip.compress(bytes(data))
+    path = tmp_path / "demo-1.0.tar.gz"
+    path.write_bytes(packed[:-6] if change == "cut" else packed)
+    assert "incomplete" in {f.check for f in analyzer.analyze_tar(path)}

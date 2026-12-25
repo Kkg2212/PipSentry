@@ -728,10 +728,18 @@ def analyze_tar(
             stream = io.BufferedReader(_BoundedGzip(handle))
             # "r|" is streaming mode: members are read in order and the
             # decompressed archive is never held in memory as a whole.
-            with tarfile.open(fileobj=stream, mode="r|") as archive:
-                return _inspect_files(
+            with tarfile.open(fileobj=stream, mode="r|", tarinfo=_Header) as archive:
+                found = _inspect_files(
                     _tar_files(archive), scripts=scripts, guard=guard, facts=facts
                 )
+                if any(f.check == "incomplete" and f.file is None for f in found):
+                    return found
+                try:
+                    return [*found, *_rest_of_tar(archive)]
+                except (_LimitExceeded, *_DAMAGED) as exc:
+                    # What was read before the damage still counts.
+                    reason = f"Archive ends unexpectedly ({type(exc).__name__})"
+                    return [*found, Finding("incomplete", reason)]
     except _LimitExceeded as exc:
         return [Finding("incomplete", str(exc))]
     except (
@@ -802,6 +810,36 @@ def _zip_scripts(archive: zipfile.ZipFile) -> BuildScripts:
             with archive.open(entry) as stream:
                 return build_scripts(stream.read(MAX_SOURCE))
     return NO_SCRIPTS
+
+
+_DAMAGED = (tarfile.TarError, OSError, EOFError, ValueError, zlib.error)
+
+
+class _Header(tarfile.TarInfo):
+    """Notes a damaged header. tarfile takes one for the end of the archive."""
+
+    damaged = False
+
+    @classmethod
+    def fromtarfile(cls, archive):
+        try:
+            return super().fromtarfile(archive)
+        except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError):
+            archive.damaged = True
+            raise
+
+
+def _rest_of_tar(archive: tarfile.TarFile) -> Iterator[Finding]:
+    """Other installers read tar files with other rules, so nothing may be left over."""
+    left = getattr(archive, "damaged", False)
+    while not left and (block := archive.fileobj.read(65536)):
+        left = bool(block.strip(b"\0"))
+    if left:
+        yield Finding(
+            "incomplete",
+            "The archive has data after its last readable entry, which another "
+            "installer may unpack.",
+        )
 
 
 def _tar_files(archive: tarfile.TarFile) -> Iterator[tuple[str, int, Reader | _Link]]:
