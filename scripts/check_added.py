@@ -11,19 +11,24 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
-from pipsentry.cli import expand, inspect_packages
+from pipsentry.cli import _Inspector, as_findings, expand, inspect_packages
+from pipsentry.compare import compare_releases
 from pipsentry.environment import Environment
 from pipsentry.extract import ExtractionResult, extract_manifest, is_manifest
 from pipsentry.locks import MAX_LOCK, is_lock
-from pipsentry.models import Target, named_targets
-from pipsentry.policy import EXIT_FAILED, gate_fails, verdict
-from pipsentry.pypi_client import PyPIClient
+from pipsentry.models import Finding, Target, named_targets
+from pipsentry.policy import EXIT_FAILED, MAX_WORKERS, gate_fails, verdict
+from pipsentry.pypi_client import PyPIClient, PyPIError
 from pipsentry.report import render_terminal
+from pipsentry.settings import PolicyError, Settings, parse_settings
 from pipsentry.tree import Tree
 
 MAX_MANIFEST = 2 * 1024 * 1024
@@ -137,17 +142,71 @@ def _without_lines(warning: str) -> str:
     return re.sub(r":\d+:", ":", warning)
 
 
-def tree_of(
+def base_policy(ref: str) -> Settings:
+    """The policy of the base commit. A pull request must not approve itself."""
+    names = git("ls-tree", "--name-only", ref, "pyproject.toml").split()
+    if not names:
+        return Settings()
+    return parse_settings(git("cat-file", "blob", f"{ref}:pyproject.toml"))
+
+
+def upgrades(before: Tree, reports: dict[str, dict]) -> dict[str, tuple[str, str]]:
+    """{label: (old version, new version)} for packages that both sides install."""
+    old: dict[str, set[str]] = {}
+    for target in before.targets:
+        pins = [s.version for s in SpecifierSet(target.specifier) if s.operator == "=="]
+        version = target.resolved or (pins[0] if len(pins) == 1 else "")
+        if version and "*" not in version:
+            old.setdefault(canonicalize_name(target.name), set()).add(version)
+    found = {}
+    for label, report in reports.items():
+        known = old.get(canonicalize_name(report["name"]), set())
+        version = report.get("version")
+        if version and known and version not in known:
+            found[label] = (max(known, key=Version), version)
+    return found
+
+
+def add_changes(
+    before: Tree, reports: dict[str, dict], client: PyPIClient, settings: Settings
+) -> None:
+    """Say what each upgraded package can do that its old version could not."""
+    env = Environment.current()
+    inspector = _Inspector(None, False, env, False, settings)
+
+    def compare(item: tuple[str, tuple[str, str]]) -> tuple[str, dict]:
+        label, (old, new) = item
+        report = reports[label]
+        try:
+            found, details = compare_releases(client, report["name"], old, new, env)
+        except PyPIError as exc:
+            found = [Finding("incomplete", f"Could not compare with {old}: {exc}")]
+            details = {"changes": None, "from": old}
+        kept = {k: v for k, v in report.items() if k not in ("findings", "risk")}
+        kept |= {"changes": details["changes"], "from": old}
+        # The release itself was inspected already. Its gaps are listed there.
+        findings = as_findings(report["findings"])
+        known = {f.check for f in findings}
+        findings += [
+            f for f in found if f.check != "incomplete" or f.check not in known
+        ]
+        return label, inspector.report(report["name"], findings, kept)
+
+    with ThreadPoolExecutor(MAX_WORKERS) as pool:
+        reports.update(pool.map(compare, upgrades(before, reports).items()))
+
+
+def trees_of(
     before: set[Target],
     after: set[Target],
     old: ExtractionResult,
     new: ExtractionResult,
     client: PyPIClient,
-) -> Tree:
+) -> tuple[Tree, Tree]:
     """The changed packages, and every indirect one that is new or has a new version.
 
     Both sides are resolved in full. A changed package can force another version of
-    something that an unchanged package already needed.
+    something that an unchanged package already needed. Also returns the old side.
     """
 
     def resolved(targets: set[Target], details: ExtractionResult) -> Tree:
@@ -156,10 +215,10 @@ def tree_of(
         return expand(result, client, Environment.current(), download=True)
 
     tree = resolved(after, new)
+    base = resolved(before, old)
     if not any(t.via for t in tree.targets) and not tree.problems:
         tree.targets = [t for t in tree.targets if t not in before]
-        return tree
-    base = resolved(before, old)
+        return tree, base
     known = {(canonicalize_name(t.name), t.specifier) for t in base.targets if t.via}
     tree.targets = [
         t
@@ -173,7 +232,11 @@ def tree_of(
     # A gap about one package may be old. A failed resolution hides new packages.
     if not tree.failed:
         tree.problems = [p for p in tree.problems if p not in base.problems]
-    return tree
+    return tree, base
+
+
+def tree_of(*args) -> Tree:
+    return trees_of(*args)[0]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -188,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
         old, new = ExtractionResult(), ExtractionResult()
         before, before_warnings = inventory(args.base, old)
         after, after_warnings = inventory(args.head, new)
+        settings = base_policy(args.base)
+    except PolicyError as exc:
+        render_terminal({}, [f"The policy of the base branch cannot be used: {exc}"])
+        return EXIT_FAILED
     except (subprocess.CalledProcessError, OSError, ValueError) as exc:
         render_terminal({}, [f"Could not compare Git trees ({type(exc).__name__})"])
         return EXIT_FAILED
@@ -202,12 +269,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             new_warnings.append(warning)
     client = PyPIClient()
-    problems = []
+    problems, base = [], Tree([])
     targets = after - before
     if targets or old.constraints != new.constraints:
-        tree = tree_of(before, after, old, new, client)
+        tree, base = trees_of(before, after, old, new, client)
         targets, problems = tree.targets, tree.problems
-    reports, errors = inspect_packages(named_targets(targets), client)
+    reports, errors = inspect_packages(
+        named_targets(targets), client, settings=settings
+    )
+    add_changes(base, reports, client, settings)
     warnings = new_warnings + problems + errors
     verdicts = {name: verdict(report) for name, report in reports.items()}
     for name, report in reports.items():

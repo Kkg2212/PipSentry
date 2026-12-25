@@ -1,0 +1,394 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PipSentry report",
+  "version": "1.0",
+  "description": "Output of every --json option. New optional fields raise the minor version, anything else the major one.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool",
+    "data",
+    "mode"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\."
+    },
+    "tool": {
+      "type": "object",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "const": "PipSentry"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "format": "date"
+      },
+      "description": "Dates of the bundled name lists."
+    },
+    "mode": {
+      "enum": [
+        "full",
+        "metadata",
+        "offline",
+        "archive",
+        "compare",
+        "environment",
+        "local-audit",
+        "offline-diff"
+      ]
+    },
+    "verdict": {
+      "enum": [
+        "PASS",
+        "REVIEW",
+        "BLOCK",
+        "INCOMPLETE"
+      ]
+    },
+    "source_checked": {
+      "type": "boolean"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "packages": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/package"
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "required": [
+        "method",
+        "direct",
+        "total"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "summary": {
+      "type": "object"
+    },
+    "scope": {
+      "type": "string"
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "changes": {
+      "type": "array"
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "packages",
+        "verdict",
+        "warnings",
+        "source_checked",
+        "dependencies"
+      ]
+    },
+    {
+      "required": [
+        "findings",
+        "summary",
+        "scope"
+      ]
+    },
+    {
+      "required": [
+        "changes",
+        "warnings"
+      ]
+    }
+  ],
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "required": [
+        "id",
+        "check",
+        "severity",
+        "confidence",
+        "reason",
+        "remediation",
+        "trace",
+        "line"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^PS-[0-9a-f]{12}(-[0-9]+)?$",
+          "description": "The same for one finding across runs, releases and moved lines."
+        },
+        "check": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "confidence": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "remediation": {
+          "type": "string"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Path inside the archive. Package reports only."
+        },
+        "path": {
+          "type": "string",
+          "description": "Path inside the audited folder. Audit reports only."
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "snippet": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context": {
+          "enum": [
+            "",
+            "install",
+            "startup",
+            "import",
+            "command",
+            "module",
+            "deferred",
+            "bundled"
+          ],
+          "description": "When the code runs."
+        },
+        "trace": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The calls that lead to this place, outermost first."
+        },
+        "accepted": {
+          "type": "object",
+          "required": [
+            "reason",
+            "expires"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "expires": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          "description": "Set by a policy exception. Accepted findings do not count."
+        },
+        "coverage_gap": {
+          "type": "boolean"
+        }
+      }
+    },
+    "file": {
+      "type": "object",
+      "required": [
+        "filename",
+        "sha256"
+      ],
+      "properties": {
+        "filename": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "package": {
+      "type": "object",
+      "required": [
+        "findings",
+        "risk",
+        "verdict"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verdict": {
+          "enum": [
+            "PASS",
+            "REVIEW",
+            "BLOCK",
+            "INCOMPLETE"
+          ]
+        },
+        "specifier": {
+          "type": "string"
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Which packages pulled this one in, outermost first."
+        },
+        "declared_at": {
+          "type": "string"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "risk": {
+          "type": "object",
+          "required": [
+            "score",
+            "severity"
+          ],
+          "properties": {
+            "score": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Ranks packages. It is the most serious finding, never a sum."
+            },
+            "severity": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            },
+            "confidence": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            },
+            "contributions": {
+              "type": "array"
+            }
+          }
+        },
+        "freshness": {
+          "type": "object",
+          "description": "When PyPI sent the data that was used."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/file"
+          },
+          "description": "The files that would be installed or built."
+        },
+        "provenance": {
+          "type": "object",
+          "required": [
+            "status",
+            "publishers",
+            "verified"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "attested",
+                "partial",
+                "none"
+              ]
+            },
+            "verified": {
+              "type": "boolean"
+            },
+            "publishers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "identity": {
+                    "type": "string"
+                  },
+                  "workflow": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "description": "Every file of the release, and how far it was read."
+        },
+        "changes": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Differences to an older release."
+        }
+      }
+    }
+  }
+}

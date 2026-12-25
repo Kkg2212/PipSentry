@@ -9,6 +9,7 @@ from packaging.utils import canonicalize_name
 from pipsentry.checks.typos import TyposquatCheck
 from pipsentry.extract import extract_manifest, is_link, is_manifest
 from pipsentry.report import _print, display_path, json_output
+from pipsentry.schema import document
 
 
 def _inventory(path: Path, side: str, warnings: list[str]) -> dict:
@@ -151,7 +152,7 @@ def compare(before: Path, after: Path, as_json: bool, fail_on_change: bool) -> i
             }
         )
     if as_json:
-        json_output({"mode": "offline-diff", "changes": changes, "warnings": warnings})
+        json_output(document("offline-diff", changes=changes, warnings=warnings))
     else:
         print(
             f"Offline dependency comparison: {len(changes)} package(s) differ"

@@ -21,6 +21,7 @@ import re
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from keyword import iskeyword
 
 from pipsentry.models import Finding
 from pipsentry.static_analysis.behaviour import AUTOMATIC, Rules
@@ -404,6 +405,7 @@ class Flow:
         self.unread: set[str] = set()  # Reached, but not valid Python.
         self.rules = Rules(self)
         self.unrolled = self.parsed = 0
+        self.crashed: list[str] = []  # Code that hit a mistake in this module.
         self.variants: dict[tuple[int, str], int] = {}
 
     # Positions and evidence
@@ -1948,6 +1950,12 @@ class Flow:
         except (_OutOfSteps, RecursionError):
             self.steps = max(0, self.steps)
             return False
+        except MemoryError:
+            raise  # The worker reports it, and what it had found so far.
+        except Exception as exc:  # noqa: BLE001 - one surprise must not hide the rest
+            place = label or (self.stack[0] if self.stack else context)
+            self.crashed.append(f"{place} ({type(exc).__name__})")
+            return True
         finally:
             self.steps += max(0, spare)
 
@@ -2336,7 +2344,7 @@ def _h_partial(flow, name, args, kwargs, frame, node):
 def _h_attrgetter(flow, name, args, kwargs, frame, node):
     """operator.attrgetter("system") and methodcaller("system", …), as a function."""
     names = text(args[0]).split(".") if args and args[0].known else []
-    if len(names) != 1 or not names[0].isidentifier():
+    if len(names) != 1 or not names[0].isidentifier() or iskeyword(names[0]):
         return Value()
     source = f"lambda o: o.{names[0]}"
     if name.endswith("methodcaller"):
@@ -2748,6 +2756,13 @@ def _analyze(
             Finding(
                 "incomplete",
                 f"Following the code that {shown} runs reached the step limit.",
+            )
+        )
+    if flow.crashed:
+        shown = ", ".join(dict.fromkeys(flow.crashed[:3]))
+        found.append(
+            Finding(
+                "incomplete", f"Following code stopped on an internal error: {shown}"
             )
         )
     for path in sorted(flow.unread):

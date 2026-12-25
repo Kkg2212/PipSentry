@@ -619,3 +619,25 @@ def test_native_memory_needs_a_way_to_run_it():
     runs = NATIVE.format("ctypes.windll.kernel32.VirtualAlloc(0, 9, 0x3000, 0x40)")
     assert level(one(runs)) == "medium"
     assert level(one(runs + "f(1)\n")) == "high"
+
+
+@pytest.mark.parametrize("name", ["None", "class", "a b", ""])
+def test_attribute_getters_with_odd_names(name):
+    code = f"import operator\nx = operator.attrgetter({name!r})\nx(1)\n"
+    assert not [f for f in flow(one(code)) if f.check == "incomplete"]
+
+
+def test_a_mistake_in_one_root_keeps_the_other_evidence(monkeypatch):
+    from pipsentry.static_analysis import flow as module
+
+    def broken(*args):
+        raise KeyError("bug")
+
+    monkeypatch.setitem(module._HANDLERS, "operator.attrgetter", broken)
+    files = {
+        "a/__init__.py": "import operator\noperator.attrgetter('x')",
+        "b/__init__.py": RUN + "f()",
+    }
+    found = {f.check: f.reason for f in flow(files)}
+    assert "a/__init__.py (KeyError)" in found["incomplete"]
+    assert "import_execution" in found

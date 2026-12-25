@@ -78,8 +78,8 @@ def test_hook_scans_actual_files_and_retains_failure(monkeypatch):
     monkeypatch.setattr("pipsentry.hooks.scan", scan)
     assert hook(["pyproject.toml", "nested/requirements-dev.txt"]) == 1
     assert calls == [
-        ["scan", "pyproject.toml", "--fail-on-high"],
-        ["scan", "nested/requirements-dev.txt", "--fail-on-high"],
+        ["scan", "pyproject.toml"],
+        ["scan", "nested/requirements-dev.txt"],
     ]
     assert hook([]) == 0
 
@@ -88,7 +88,7 @@ def test_hook_passes_options_through(monkeypatch):
     calls = []
     monkeypatch.setattr("pipsentry.hooks.scan", lambda args: calls.append(args) or 0)
     assert hook(["--no-download", "requirements.txt"]) == 0
-    assert calls == [["scan", "requirements.txt", "--fail-on-high", "--no-download"]]
+    assert calls == [["scan", "requirements.txt", "--no-download"]]
 
 
 def test_pr_is_not_failed_by_base_branch_warnings(tmp_path, monkeypatch, pr_check):
@@ -163,7 +163,7 @@ def test_pr_checks_version_only_change(tmp_path, monkeypatch, pr_check, filename
     monkeypatch.setattr(
         pr_check,
         "inspect_packages",
-        lambda targets, client: (seen.extend(targets.values()) or {}, []),
+        lambda targets, client, **_: (seen.extend(targets.values()) or {}, []),
     )
     assert pr_check.main([base, head]) == 0
     assert seen == [Target("example", "==2.0")]
@@ -210,7 +210,7 @@ def test_pr_checks_hash_only_changes_and_batches_git_reads(
     monkeypatch.setattr(
         pr_check,
         "inspect_packages",
-        lambda targets, client: (seen.extend(targets.values()) or {}, []),
+        lambda targets, client, **_: (seen.extend(targets.values()) or {}, []),
     )
     assert pr_check.main([base, head]) == 0
     assert seen == [Target("example", "==1", frozenset(["b" * 64]))]

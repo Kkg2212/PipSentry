@@ -3,11 +3,13 @@
 import base64
 import hashlib
 import os
+import sys
 from html import escape
 from pathlib import Path
 
 from pipsentry import __version__
 from pipsentry.report import safe_terminal
+from pipsentry.scoring import INCOMPLETE_SIGNALS, PARTIAL_SIGNALS
 
 _SCRIPT = """const search = document.querySelector('#search');
 const level = document.querySelector('#level');
@@ -65,6 +67,78 @@ def _text(value: str) -> str:
     return escape(safe_terminal(value))
 
 
+def save(path: Path, report: dict) -> bool:
+    """Write the report and say how that went."""
+    try:
+        write_html(path, report)
+    except (OSError, ValueError):
+        print(
+            "Could not create report. Choose a new writable local .html file.",
+            file=sys.stderr,
+        )
+        return False
+    print("HTML report saved.", file=sys.stderr)
+    return True
+
+
+def _view(report: dict) -> dict:
+    """Heading, totals and rows, from an audit or a package report."""
+    if "packages" not in report:
+        summary = report["summary"]
+        return {
+            "kind": "LOCAL AUDIT",
+            "title": report["scope"],
+            "intro": f"{summary['files']} files in {summary['directories']} folders · "
+            f"{summary['python']} Python files · {summary['scripts']} scripts · "
+            f"{summary['archives']} archives · {summary['dependencies']} dependencies",
+            "note": "Review high findings first. Check any coverage gaps before relying "
+            "on this report. Offline checks exclude live advisories, native "
+            "instructions and Git history.",
+            "totals": [
+                (key, label, summary[key])
+                for key, label in (
+                    ("high", "High"),
+                    ("medium", "Medium"),
+                    ("low", "Low"),
+                    ("gaps", "Coverage gaps"),
+                    ("omitted", "Omitted"),
+                )
+            ],
+            "rows": [("", item, item["coverage_gap"]) for item in report["findings"]],
+        }
+    verdicts = [p["verdict"] for p in report["packages"].values()]
+    order = {"high": 0, "medium": 1, "low": 2}
+    rows = [
+        (f"{name} {package.get('version') or ''}".strip(), item, gap)
+        for name, package in report["packages"].items()
+        for item in package["findings"]
+        for gap in [item["check"] in INCOMPLETE_SIGNALS | PARTIAL_SIGNALS]
+    ]
+    rows.sort(key=lambda row: order[row[1]["severity"]])
+    note = (
+        "A PASS means that no check found a reason to stop. It is not proof of safety."
+    )
+    if report["warnings"]:
+        note = "Problems: " + " ".join(report["warnings"]) + " " + note
+    return {
+        "kind": report["mode"].upper(),
+        "title": f"{report['verdict']}: {len(verdicts)} package(s)",
+        "intro": f"Name lists from {report['data']['popular_names']}. "
+        f"Report format {report['schema_version']}.",
+        "note": note,
+        "totals": [
+            (color, label.capitalize(), verdicts.count(label))
+            for color, label in (
+                ("high", "BLOCK"),
+                ("medium", "INCOMPLETE"),
+                ("medium", "REVIEW"),
+                ("low", "PASS"),
+            )
+        ],
+        "rows": rows,
+    }
+
+
 def write_html(path: Path, report: dict) -> None:
     """Exclusive creation avoids overwriting files or following a final link."""
     if (
@@ -74,7 +148,7 @@ def write_html(path: Path, report: dict) -> None:
     ):
         raise ValueError
     digest = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode()
-    summary = report["summary"]
+    view = _view(report)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     with os.fdopen(
         os.open(path, flags, 0o600), "w", encoding="utf-8", newline="\n"
@@ -83,22 +157,15 @@ def write_html(path: Path, report: dict) -> None:
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{digest}'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PipSentry local audit</title><style>{_STYLE}</style></head>
-<body><main><header>PIPSENTRY &nbsp; / &nbsp; LOCAL AUDIT &nbsp; {__version__}</header>
-<h1>{_text(report["scope"])}</h1>
-<p>{summary["files"]} files in {summary["directories"]} folders · {summary["python"]} Python files · {summary["scripts"]} scripts · {summary["archives"]} archives · {summary["dependencies"]} dependencies</p>
-<section aria-label="Audit totals">""")
-        for key, label in (
-            ("high", "High"),
-            ("medium", "Medium"),
-            ("low", "Low"),
-            ("gaps", "Coverage gaps"),
-            ("omitted", "Omitted"),
-        ):
-            out.write(f'<div class="{key}"><b>{summary[key]}</b>{label}</div>')
-        out.write("""</section>
-<p>Review high findings first. Check any coverage gaps before relying on this report.
-Offline checks exclude live advisories, native instructions and Git history.</p>
+<title>PipSentry {view["kind"].lower()}</title><style>{_STYLE}</style></head>
+<body><main><header>PIPSENTRY &nbsp; / &nbsp; {_text(view["kind"])} &nbsp; {__version__}</header>
+<h1>{_text(view["title"])}</h1>
+<p>{_text(view["intro"])}</p>
+<section aria-label="Totals">""")
+        for key, label, count in view["totals"]:
+            out.write(f'<div class="{key}"><b>{count}</b>{label}</div>')
+        out.write(f"</section><p>{_text(view['note'])}</p>")
+        out.write("""
 <nav aria-label="Filter findings">
 <input type="search" id="search" aria-label="Search findings" placeholder="Search paths, checks and reasons">
 <select id="level" aria-label="Severity or coverage">
@@ -106,12 +173,21 @@ Offline checks exclude live advisories, native instructions and Git history.</p>
 <option value="medium">Medium</option><option value="low">Low</option>
 <option value="gap">Coverage gaps</option></select><output id="count"></output></nav>
 <table><thead><tr><th>Severity</th><th>Location</th><th>Check and reason</th></tr></thead><tbody>""")
-        for item in report["findings"]:
+        for package, item, is_gap in view["rows"]:
             level = _text(item["severity"])
-            gap = " gap" if item["coverage_gap"] else ""
-            location = _text(item["path"])
-            if item["line"]:
-                location += f":{item['line']}"
+            gap = " gap" if is_gap else ""
+            place = item.get("file") or item.get("path") or ""
+            if place and item.get("line"):
+                place += f":{item['line']}"
+            location = "<br>".join(_text(part) for part in (package, place) if part)
+            details = "".join(
+                f"<br><code>{_text(part)}</code>"
+                for part in (item.get("snippet"), " → ".join(item["trace"]))
+                if part
+            )
+            if accepted := item.get("accepted"):
+                details += f"<br>Accepted until {_text(accepted['expires'])}: "
+                details += _text(accepted["reason"])
             out.write(f"""<tr class="{level}{gap}"><td><strong>{level.capitalize()}</strong>{" · Gap" if gap else ""}</td>
-<td><code>{location}</code></td><td><code>{_text(item["check"])}</code><br>{_text(item["reason"])}</td></tr>""")
+<td><code>{location}</code></td><td><code>{_text(item["check"])}</code> {_text(item["id"])}<br>{_text(item["reason"])}{details}<br>{_text(item["remediation"])}</td></tr>""")
         out.write(f"</tbody></table></main><script>{_SCRIPT}</script></body></html>")

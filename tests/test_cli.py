@@ -8,6 +8,7 @@ import tarfile
 import pytest
 from conftest import simple_index
 
+from pipsentry import __version__
 from pipsentry.cli import inspect_packages, main
 from pipsentry.pypi_client import PyPIClient, PyPIError
 from pipsentry.scoring import score_findings
@@ -44,7 +45,11 @@ def test_scan_requirements_json(tmp_path, capsys, monkeypatch):
         "pipsentry.cli.expand", lambda result, *_, **__: Tree([*result.declarations])
     )
     assert main(["scan", str(path), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {
+    output = json.loads(capsys.readouterr().out)
+    assert output.pop("schema_version") == "1.0"
+    assert output.pop("tool") == {"name": "PipSentry", "version": __version__}
+    assert output.pop("data").keys() == {"popular_names", "import_names"}
+    assert output == {
         "packages": {
             p: {
                 "findings": [],

@@ -8,7 +8,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from pipsentry import __version__
-from pipsentry.scoring import is_incomplete
+from pipsentry.schema import SCHEMA_VERSION, remediation
+from pipsentry.scoring import is_incomplete, rate
 
 # Keep terminal controls, bidi overrides and undecodable filenames visible.
 _ESCAPES = {
@@ -176,6 +177,10 @@ def render_terminal(
             _print(
                 f"  [{check}] {item['reason']}" + (f" ({location})" if location else "")
             )
+            if accepted := item.get("accepted"):
+                _print(
+                    f"    Accepted until {accepted['expires']}: {accepted['reason']}"
+                )
             if item["snippet"]:
                 _print(f"    {item['snippet']}")
         for check, count in shown.items():
@@ -240,14 +245,23 @@ def sarif_report(
                 text += f" (in source archive: {item['file']}{line})"
             result = {
                 "ruleId": rule,
-                "level": _LEVELS[report["risk"]["severity"]],
+                "level": _LEVELS[rate(item).severity],
                 "message": {"text": text},
                 "properties": {
                     "package": package,
                     "score": report["risk"]["score"],
+                    "verdict": report.get("verdict"),
+                    "confidence": rate(item).confidence,
+                    "trace": list(item.get("trace", ())),
                     **({"version": report["version"]} if "version" in report else {}),
                 },
             }
+            if "id" in item:
+                result["partialFingerprints"] = {"pipsentry/v1": item["id"]}
+            if accepted := item.get("accepted"):
+                result["suppressions"] = [
+                    {"kind": "external", "justification": accepted["reason"]}
+                ]
             if package in origins:
                 path, line = origins[package]
                 if path not in locations:
@@ -275,6 +289,7 @@ def sarif_report(
                             {
                                 "id": name,
                                 "shortDescription": {"text": name.replace("_", " ")},
+                                "help": {"text": remediation(name)},
                             }
                             for name in sorted(rule_names)
                         ],
@@ -284,7 +299,11 @@ def sarif_report(
                 "invocations": [
                     {
                         "executionSuccessful": not warnings and not incomplete,
-                        "properties": {"source_checked": source_checked, "mode": mode},
+                        "properties": {
+                            "source_checked": source_checked,
+                            "mode": mode,
+                            "schema_version": SCHEMA_VERSION,
+                        },
                         # Scan problems are tool notifications, not code findings.
                         "toolExecutionNotifications": [
                             {"level": "warning", "message": {"text": warning}}

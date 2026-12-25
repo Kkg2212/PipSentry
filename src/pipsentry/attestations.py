@@ -5,6 +5,7 @@ the scanner itself. Without it, reports say that signatures were not verified. P
 verifies them at upload, so what is left unchecked is PyPI's own word.
 """
 
+import logging
 import threading
 
 MISSING = (
@@ -12,6 +13,7 @@ MISSING = (
     "instead of relying on PyPI's check at upload."
 )
 _LOCK = threading.Lock()  # The trust root is one file on disk.
+_refreshed = False  # Sigstore would otherwise update its trust root for every file.
 
 
 def verify(provenance: dict, filename: str, sha256: str) -> tuple[str, str]:
@@ -26,13 +28,17 @@ def verify(provenance: dict, filename: str, sha256: str) -> tuple[str, str]:
         )
     except ImportError:
         return "unavailable", MISSING
+    global _refreshed
+    # It warns on every call that it uses the copy that was just refreshed.
+    logging.getLogger("sigstore._internal.tuf").setLevel(logging.ERROR)
     try:
         parsed = Provenance.model_validate(provenance)
         file = Distribution(name=filename, digest=sha256)
         with _LOCK:
             for bundle in parsed.attestation_bundles:
                 for attestation in bundle.attestations:
-                    attestation.verify(bundle.publisher, file)
+                    attestation.verify(bundle.publisher, file, offline=_refreshed)
+                    _refreshed = True
     except VerificationError:
         return "invalid", "the signature, publisher or digest does not match."
     except (AttestationError, ValidationError):

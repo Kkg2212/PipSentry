@@ -51,7 +51,11 @@ _BASE = {
     "startup": (STARTUP_EXEC, HIGH, "each time Python starts"),
     "import": (IMPORT_EXEC, MEDIUM, "when the package is imported"),
     "module": (IMPORT_EXEC, LOW, "when this module is imported on its own"),
-    "bundled": (IMPORT_EXEC, LOW, "in a file that is not installed"),
+    "bundled": (
+        IMPORT_EXEC,
+        LOW,
+        "when a file that is not installed, such as an example, runs",
+    ),
 }
 _PLAIN = frozenset(check for check, _, _ in _BASE.values())
 _WHEN = {

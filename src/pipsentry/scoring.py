@@ -65,6 +65,15 @@ SIGNALS = {
     "import_execution": Signal(MEDIUM, MEDIUM, 40),
     "install_hook": Signal(MEDIUM, MEDIUM, 40),
     "dynamic_target": Signal(MEDIUM, MEDIUM, 40),
+    # Compared with another release
+    "new_capability": Signal(MEDIUM, MEDIUM, 45),
+    "new_startup_file": Signal(MEDIUM, HIGH, 45),
+    "new_native_code": Signal(MEDIUM, HIGH, 35),
+    "new_command": _low(10, HIGH),
+    "new_dependency": _low(10, HIGH),
+    # Installed files
+    "modified_file": Signal(HIGH, HIGH, 80),
+    "unowned_file": Signal(MEDIUM, HIGH, 40),
     "publisher_changed": Signal(MEDIUM, MEDIUM, 45),
     "lost_provenance": Signal(MEDIUM, MEDIUM, 40),
     "recent_release": Signal(MEDIUM, HIGH, 35),
@@ -72,6 +81,7 @@ SIGNALS = {
     "bytecode_only": Signal(MEDIUM, HIGH, 40),
     "unchecked_bytecode": Signal(MEDIUM, HIGH, 40),
     # Context
+    "exception_expired": _low(10, HIGH),
     "project_status": _low(10, HIGH),
     "release_gap": _low(20),
     "repo_mismatch": _low(20),
@@ -138,6 +148,8 @@ def score_findings(findings: list[dict]) -> dict:
     """The most serious finding decides. ``score`` ranks packages and is not a sum."""
     best: dict[str, Signal] = {}
     for finding in findings:
+        if finding.get("accepted"):
+            continue  # Reviewed. See settings.py.
         signal = rate(finding)
         check = finding["check"]
         if check not in best or signal.points > best[check].points:

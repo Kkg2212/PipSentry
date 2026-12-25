@@ -28,7 +28,8 @@ from pipsentry.extract import (
 from pipsentry.gitignore import IgnoreRules, tracked_files
 from pipsentry.policy import EXIT_AUTH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, THRESHOLDS
 from pipsentry.report import json_output, render_audit
-from pipsentry.scoring import INCOMPLETE_SIGNALS, PARTIAL_SIGNALS, score_findings
+from pipsentry.schema import describe, document
+from pipsentry.scoring import INCOMPLETE_SIGNALS, PARTIAL_SIGNALS, rate
 from pipsentry.static_analysis.analyzer import (
     MAX_SOURCE,
     NO_SCRIPTS,
@@ -192,15 +193,13 @@ class _Audit:
                 )
             grouped.setdefault(path, []).append(item)
         for path, group in grouped.items():
-            risk = score_findings(
-                [{"file": path, "check": item.check} for item in group]
-            )
             for item in group:
+                severity = rate({"check": item.check, "severity": item.severity})
                 self.flag(
                     path,
                     item.check,
                     item.reason,
-                    risk["severity"],
+                    severity.severity,
                     item.line,
                     gap=item.check in GAPS,
                 )
@@ -651,17 +650,17 @@ class _Audit:
             )
         }
         counts.update({level: levels[level] for level in ("high", "medium", "low")})
-        return {
-            "mode": "local-audit",
-            "scope": self.root.name or ".",
-            "limitations": [
+        return document(
+            "local-audit",
+            scope=self.root.name or ".",
+            limitations=[
                 "No live vulnerability queries",
                 "No native-code analysis",
                 "No Git history inspection",
             ],
-            "summary": counts,
-            "findings": self.findings,
-        }
+            summary=counts,
+            findings=describe("audit", self.findings),
+        )
 
 
 def run(
@@ -707,17 +706,10 @@ def run(
     else:
         render_audit(report, details=details)
     if html is not None:
-        from pipsentry.html_report import write_html
+        from pipsentry.html_report import save
 
-        try:
-            write_html(html, report)
-        except (OSError, ValueError):
-            print(
-                "Could not create report. Choose a new writable local .html file.",
-                file=sys.stderr,
-            )
+        if not save(html, report):
             return EXIT_USAGE
-        print("HTML report saved.", file=sys.stderr)
     review = THRESHOLDS[fail_on] == "review" and s["medium"]
     failed = s["high"] or s["gaps"] or s["omitted"] or review
     return EXIT_FAILED if failed else EXIT_OK

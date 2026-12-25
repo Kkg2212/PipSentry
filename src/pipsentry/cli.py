@@ -6,8 +6,8 @@ import re
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
-from datetime import UTC, datetime
+from dataclasses import asdict, replace
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import NoReturn
 
@@ -52,8 +52,10 @@ from pipsentry.report import (
     render_terminal,
     sarif_report,
 )
+from pipsentry.schema import describe, document
 from pipsentry.scoring import PARTIAL_SIGNALS, is_incomplete, score_findings
 from pipsentry.selection import installable_wheels, parse_files, usable_files
+from pipsentry.settings import PolicyError, Settings, load_settings
 from pipsentry.static_analysis.analyzer import StaticAnalysisCheck, examine_local
 from pipsentry.static_analysis.facts import Facts
 from pipsentry.tree import Tree, resolve
@@ -75,6 +77,109 @@ def _days(text: str) -> int:
     return int(text)
 
 
+def _version(text: str) -> str:
+    try:
+        return str(Version(text))
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a version such as 1.2.3") from None
+
+
+def _date(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a date such as 2026-07-01") from None
+
+
+def _output_options(command: argparse.ArgumentParser) -> None:
+    output = command.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="Output JSON")
+    output.add_argument("--sarif", action="store_true", help="Output SARIF")
+    command.add_argument(
+        "--html",
+        type=Path,
+        metavar="FILE",
+        help="Also create a searchable offline HTML report (new file only)",
+    )
+    gate = command.add_mutually_exclusive_group()
+    gate.add_argument(
+        "--fail-on",
+        choices=tuple(THRESHOLDS),
+        help="Lowest result that fails (default: block). medium and high are aliases",
+    )
+    gate.add_argument(
+        "--fail-on-high",
+        dest="fail_on",
+        action="store_const",
+        const="block",
+        help="Same as --fail-on block",
+    )
+    command.add_argument(
+        "--no-snippets", action="store_true", help="Omit source excerpts from reports"
+    )
+
+
+def _target_option(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--target",
+        metavar="PYTHON-PLATFORM",
+        help=f"Environment to select releases for, such as {EXAMPLES} "
+        "(default: this one)",
+    )
+
+
+def _download_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--offline",
+        action="store_true",
+        help="No network or registry cache. Check names only, or analyze a local archive.",
+    )
+    command.add_argument(
+        "--all-wheels",
+        action="store_true",
+        help="Download and read every wheel, not only the one for the target",
+    )
+    command.add_argument(
+        "--no-deps",
+        dest="deps",
+        action="store_false",
+        help="Only look at the named packages, not at what they depend on",
+    )
+    command.add_argument(
+        "--strict",
+        action="store_true",
+        help="Require source coverage, including otherwise tolerated gaps",
+    )
+    command.add_argument(
+        "--no-download",
+        dest="download",
+        action="store_false",
+        help="Skip downloading archives: run only the name and metadata checks",
+    )
+
+
+def _shared_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--cooldown",
+        type=_days,
+        metavar="DAYS",
+        help="Flag releases newer than this, pinned or not "
+        f"(default: {COOLDOWN_DAYS}, 0 turns it off)",
+    )
+    command.add_argument(
+        "--policy",
+        type=Path,
+        metavar="FILE",
+        help="Read [tool.pipsentry] from this file (default: ./pyproject.toml)",
+    )
+    command.add_argument(
+        "--no-cache", action="store_true", help="Bypass the metadata disk cache"
+    )
+    command.add_argument(
+        "-v", "--verbose", action="store_true", help="Log progress to stderr"
+    )
+
+
 def _iso(moment: float) -> str:
     return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -88,10 +193,12 @@ class _Inspector:
         download: bool,
         env: Environment | None,
         all_wheels: bool,
-        cooldown_days: int = COOLDOWN_DAYS,
+        settings: Settings | None = None,
     ):
         self.client = client
-        self.cooldown_days = cooldown_days
+        self.settings = settings or Settings()
+        days = self.settings.cooldown_days
+        self.cooldown_days = COOLDOWN_DAYS if days is None else days
         self.env = env or Environment.current()
         self.typos = TyposquatCheck()
         if client is not None:
@@ -112,7 +219,7 @@ class _Inspector:
         except InvalidName:
             return None, [f"{label}: invalid package name. Supply a PyPI project name."]
         logger.info("Inspecting %s", target.name)
-        report = target.describe()
+        report = {"name": canonicalize_name(target.name), **target.describe()}
         if self.client is not None and not target.public:
             findings.append(
                 Finding("incomplete", "Non-default source. Public PyPI lookup skipped.")
@@ -123,7 +230,19 @@ class _Inspector:
             except PyPIError as exc:
                 errors.append(f"{label}: {exc}")
                 findings.append(Finding("incomplete", str(exc)))
-        return _report(findings, report), errors
+        return self.report(target.name, findings, report), errors
+
+    def report(self, name: str, findings: list[Finding], metadata: dict) -> dict:
+        items = [asdict(f) for f in findings]
+        notes = self.settings.apply(
+            name, metadata.get("version"), metadata.get("files", []), items
+        )
+        items += [asdict(Finding(**note)) for note in notes]
+        return {
+            **metadata,
+            "findings": describe(canonicalize_name(name), items),
+            "risk": score_findings(items),
+        }
 
     def _registry(self, target: Target, findings: list[Finding], report: dict) -> None:
         name = target.name
@@ -230,6 +349,9 @@ class _Inspector:
             # The files that would be used: the best wheel and the source archive.
             wheels = installable_wheels(considered, self.env)[:1]
             chosen = wheels + [f for f in considered if not f.wheel][:1]
+            report["files"] = [
+                {"filename": f["filename"], "sha256": f["sha256"]} for f in chosen
+            ]
             found, report["provenance"] = self.provenance.run(
                 name, version, files, chosen
             )
@@ -291,7 +413,7 @@ def inspect_packages(
     *,
     env: Environment | None = None,
     all_wheels: bool = False,
-    cooldown_days: int = COOLDOWN_DAYS,
+    settings: Settings | None = None,
 ) -> tuple[dict, list[str]]:
     """Inspect every target, a few at a time. Results are always in name order."""
     targets = (
@@ -300,7 +422,7 @@ def inspect_packages(
         else {name: Target(name) for name in packages}
     )
     ordered = sorted(targets.items())
-    inspector = _Inspector(client, download, env, all_wheels, cooldown_days)
+    inspector = _Inspector(client, download, env, all_wheels, settings)
     if client is None or len(ordered) < 2:
         results = [inspector.run(label, target) for label, target in ordered]
     else:
@@ -319,11 +441,6 @@ def origins_of(result: ExtractionResult) -> list[tuple[Target, tuple[str, int]]]
     return list(reversed(result.declarations.items()))
 
 
-def _report(findings: list[Finding], metadata: dict) -> dict:
-    items = [asdict(f) for f in findings]
-    return {**metadata, "findings": items, "risk": score_findings(items)}
-
-
 def extract(path: Path) -> ExtractionResult:
     """Pick an extractor based on what kind of path this is."""
     if path.is_dir() or path.suffix == ".py":
@@ -332,6 +449,32 @@ def extract(path: Path) -> ExtractionResult:
     cwd = Path.cwd().resolve()
     boundary = cwd if path.resolve().is_relative_to(cwd) else path.parent
     return extract_manifest(path, boundary=boundary)
+
+
+def _requirements(values: list[str], warnings: list[str]) -> ExtractionResult:
+    """Requirements from the command line."""
+    result = ExtractionResult()
+    for index, value in enumerate(values, 1):
+        try:
+            req = Requirement(value)
+            if req.url:
+                raise ValueError
+            for clause in req.specifier:
+                if clause.operator == "===":
+                    Version(clause.version)
+            result.add(
+                req.name,
+                "",
+                index,
+                str(req.specifier),
+                extras=frozenset(map(canonicalize_name, req.extras)),
+                marker=str(req.marker or ""),
+            )
+        except (ValueError, RecursionError):
+            warnings.append(
+                f"Argument {index}: Invalid requirement. Supply a PyPI name and optional version specifier."
+            )
+    return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -423,77 +566,64 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="+",
         help="PyPI names or quoted requirements, e.g. requests==2.32.3",
     )
+    compare = commands.add_parser(
+        "compare",
+        help="Show what a new release can do that an older one could not",
+        description="Read two releases of a package and report new behaviour, startup "
+        "files, commands, dependencies, compiled files and publishers.",
+    )
+    compare.add_argument("package", help="PyPI name")
+    compare.add_argument("old", type=_version, help="Version to compare with")
+    compare.add_argument("new", type=_version, help="Version to judge")
+    installed = commands.add_parser(
+        "env",
+        help="Inspect an installed environment without importing its packages",
+        description="Compare installed files with their RECORD, read their code as data "
+        "and look up each release.",
+    )
+    installed.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        help="Virtual environment or site-packages folder (default: the active one, "
+        "or ./.venv)",
+    )
+    approve = commands.add_parser(
+        "approve",
+        help="Write hashes of packages that pass, for pip --require-hashes",
+        description="Check requirements and everything they need. If all pass, write "
+        "a requirements file with the hash of each file that was read.",
+    )
+    approve.add_argument("package", nargs="*", help="Requirements to approve")
+    approve.add_argument(
+        "-r", "--requirement", type=Path, metavar="FILE", help="Read them from a file"
+    )
+    approve.add_argument(
+        "-o", "--output", type=Path, metavar="FILE", help="Write here, not to stdout"
+    )
+    approve.add_argument(
+        "--reason",
+        help="Accept REVIEW findings for this reason and record that in the policy file",
+    )
+    approve.add_argument(
+        "--expires",
+        type=_date,
+        metavar="YYYY-MM-DD",
+        help="Last day the accepted findings stay accepted",
+    )
     for command in (scan, check):
-        output = command.add_mutually_exclusive_group()
-        output.add_argument("--json", action="store_true", help="Output JSON")
-        output.add_argument("--sarif", action="store_true", help="Output SARIF")
-        gate = command.add_mutually_exclusive_group()
-        gate.add_argument(
-            "--fail-on",
-            choices=tuple(THRESHOLDS),
-            default="block",
-            help="Lowest result that fails (default: block). medium and high are "
-            "aliases",
-        )
-        gate.add_argument(
-            "--fail-on-high",
-            dest="fail_on",
-            action="store_const",
-            const="block",
-            help="Same as --fail-on block",
-        )
-        command.add_argument(
-            "--offline",
-            action="store_true",
-            help="No network or registry cache. Check names only, or analyze a local archive.",
-        )
-        command.add_argument(
-            "--target",
-            metavar="PYTHON-PLATFORM",
-            help=f"Environment to select releases for, such as {EXAMPLES} "
-            "(default: this one)",
-        )
-        command.add_argument(
-            "--all-wheels",
-            action="store_true",
-            help="Download and read every wheel, not only the one for the target",
-        )
-        command.add_argument(
-            "--cooldown",
-            type=_days,
-            default=COOLDOWN_DAYS,
-            metavar="DAYS",
-            help="Flag releases newer than this, pinned or not (default: %(default)s, "
-            "0 turns it off)",
-        )
-        command.add_argument(
-            "--no-deps",
-            dest="deps",
-            action="store_false",
-            help="Only look at the named packages, not at what they depend on",
-        )
-        command.add_argument(
-            "--no-cache", action="store_true", help="Bypass the metadata disk cache"
-        )
-        command.add_argument(
-            "--no-snippets",
-            action="store_true",
-            help="Omit source excerpts from reports",
-        )
-        command.add_argument(
-            "--strict",
-            action="store_true",
-            help="Require source coverage, including otherwise tolerated gaps",
-        )
-        command.add_argument(
-            "--no-download",
-            dest="download",
-            action="store_false",
-            help="Skip downloading archives: run only the name and metadata checks",
-        )
-        command.add_argument(
-            "-v", "--verbose", action="store_true", help="Log progress to stderr"
-        )
+        _download_options(command)
+    for command in (scan, check, compare, installed):
+        _output_options(command)
+    for command in (scan, check, compare, approve):
+        _target_option(command)
+    for command in (scan, check, compare, installed, approve):
+        _shared_options(command)
+    installed.add_argument(
+        "--offline",
+        action="store_true",
+        help="Read the files only. Do not look up advisories or releases",
+    )
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         parser.error("Unrecognized arguments. Use --help to see supported options.")
@@ -518,35 +648,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(levelname)s %(name)s: %(message)s",
     )
     try:
+        settings = load_settings(args.policy)
+    except PolicyError as exc:
+        parser.exit(EXIT_USAGE, f"PipSentry: the policy cannot be used: {exc}\n")
+    if args.cooldown is not None:
+        settings = replace(settings, cooldown_days=args.cooldown)
+    args.fail_on = getattr(args, "fail_on", None) or settings.fail_on or "block"
+    args.target = getattr(args, "target", None) or settings.target
+    try:
         env = Environment.parse(args.target) if args.target else None
     except TargetError as exc:
         parser.error(str(exc))
+    if args.command == "env":
+        return _env(parser, args, settings)
+    if args.command == "compare":
+        return _compare(args, settings, env)
+    if args.command == "approve":
+        return _approve(parser, args, settings, env)
     warnings: list[str] = []
     origins: dict[str, tuple[str, int]] = {}
     local = None
     dependencies = None
     if args.command == "check":
-        result = ExtractionResult()
-        for index, value in enumerate(args.package, 1):
-            try:
-                req = Requirement(value)
-                if req.url:
-                    raise ValueError
-                for clause in req.specifier:
-                    if clause.operator == "===":
-                        Version(clause.version)
-                result.add(
-                    req.name,
-                    "",
-                    index,
-                    str(req.specifier),
-                    extras=frozenset(map(canonicalize_name, req.extras)),
-                    marker=str(req.marker or ""),
-                )
-            except (ValueError, RecursionError):
-                warnings.append(
-                    f"Argument {index}: Invalid requirement. Supply a PyPI name and optional version specifier."
-                )
+        result = _requirements(args.package, warnings)
         packages = named_targets(result.declarations)
     else:
         path = Path(args.path)
@@ -579,9 +703,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode = "archive"
         examination, digest = examine_local(local, args.sha256)
         findings = examination.findings
-        inspector = _Inspector(None, False, None, False)
+        inspector = _Inspector(None, False, None, False, settings)
         findings += inspector.build_requirements(examination.facts)
-        reports = {local.name: _report(findings, {"sha256": digest})}
+        project = examination.facts.metadata
+        files = {"files": [{"filename": local.name, "sha256": digest}]}
+        if project.get("version"):
+            files["version"] = project["version"]
+        name = project.get("name") or local.name
+        reports = {
+            local.name: inspector.report(name, findings, {"sha256": digest, **files})
+        }
         origins[local.name] = (str(local), 1)
     else:
         mode = "offline" if args.offline else ("full" if args.download else "metadata")
@@ -589,7 +720,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--strict requires archive analysis")
         client = None
         if not args.offline:
-            client = PyPIClient(ttl=0) if args.no_cache else PyPIClient()
+            client = _client(args)
         if client is not None and args.deps:
             tree = expand(
                 result, client, env or Environment.current(), download=args.download
@@ -612,11 +743,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             download=args.download and not args.offline,
             env=env,
             all_wheels=args.all_wheels,
-            cooldown_days=args.cooldown,
+            settings=settings,
         )
         warnings.extend(errors)
 
-    source_checked = mode in {"full", "archive"} and bool(reports) and not warnings
+    return _finish(
+        args, reports, warnings, origins=origins, mode=mode, dependencies=dependencies
+    )
+
+
+def _finish(
+    args: argparse.Namespace,
+    reports: dict[str, dict],
+    warnings: list[str],
+    *,
+    mode: str,
+    origins: dict[str, tuple[str, int]] | None = None,
+    dependencies: dict | None = None,
+) -> int:
+    """Decide the verdicts, print the report and return the exit code."""
+    origins = origins or {}
+    whole = mode in {"archive", "compare", "environment"}
+    source_checked = (mode == "full" or whole) and bool(reports) and not warnings
     gaps = PARTIAL_SIGNALS | {"missing", "missing_release"}
     for name, report in reports.items():
         items = report["findings"]
@@ -627,7 +775,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             source_checked = False
         elif any(f["check"] in gaps for f in items):
             source_checked = False
-            if args.strict:
+            if getattr(args, "strict", False):
                 warnings.append(
                     f"{name}: source coverage required by --strict is unavailable"
                 )
@@ -642,9 +790,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["verdict"] = str(shown)
     failed = gate_fails(base.values(), args.fail_on, warnings)
     overall = worst(Verdict(r["verdict"]) for r in reports.values())
-    untraced = mode != "archive" and dependencies is None and bool(reports)
+    untraced = not whole and dependencies is None and bool(reports)
     if (warnings or untraced) and overall is not Verdict.BLOCK:
         overall = Verdict.INCOMPLETE
+    for name, report in reports.items():
+        if name in origins:
+            path, line = origins[name]
+            report["declared_at"] = f"{display_path(path)}:{line}"
+    result = document(
+        mode,
+        packages=reports,
+        warnings=warnings,
+        verdict=str(overall),
+        source_checked=source_checked,
+        dependencies=dependencies
+        or {"method": "not checked", "direct": len(reports), "total": len(reports)},
+    )
+    if args.html is not None:
+        from pipsentry.html_report import save
+
+        if not save(args.html, result):
+            return EXIT_USAGE
     if args.sarif:
         json_output(
             sarif_report(
@@ -652,28 +818,148 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     elif args.json:
-        for name, report in reports.items():
-            if name in origins:
-                path, line = origins[name]
-                report["declared_at"] = f"{display_path(path)}:{line}"
-        json_output(
-            {
-                "packages": reports,
-                "warnings": warnings,
-                "verdict": str(overall),
-                "source_checked": source_checked,
-                "mode": mode,
-                "dependencies": dependencies
-                or {
-                    "method": "not checked",
-                    "direct": len(reports),
-                    "total": len(reports),
-                },
-            }
-        )
+        json_output(result)
     else:
         render_terminal(reports, warnings, source_checked=source_checked, mode=mode)
     return EXIT_FAILED if failed else EXIT_OK
+
+
+def _client(args: argparse.Namespace) -> PyPIClient:
+    return PyPIClient(ttl=0) if args.no_cache else PyPIClient()
+
+
+def _compare(
+    args: argparse.Namespace, settings: Settings, env: Environment | None
+) -> int:
+    from pipsentry.compare import compare_releases
+
+    env = env or Environment.current()
+    inspector = _Inspector(None, False, env, False, settings)
+    warnings: list[str] = []
+    reports = {}
+    try:
+        name = canonicalize_name(args.package, validate=True)
+        found, details = compare_releases(_client(args), name, args.old, args.new, env)
+        details |= {"name": name, "version": args.new}
+        reports[name] = inspector.report(name, found, details)
+    except InvalidName:
+        warnings.append("Invalid package name. Supply a PyPI project name.")
+    except PyPIError as exc:
+        warnings.append(str(exc))
+    return _finish(args, reports, warnings, mode="compare")
+
+
+def _env(parser, args: argparse.Namespace, settings: Settings) -> int:
+    from pipsentry.installed import NoEnvironment, Reader, find_site_packages
+
+    try:
+        sites = find_site_packages(args.path)
+    except (NoEnvironment, OSError):
+        parser.exit(
+            EXIT_USAGE,
+            "PipSentry: no Python environment found. Give the path of one.\n",
+        )
+    found = [item for site in sites for item in Reader(site).packages()]
+    client = None if args.offline else _client(args)
+    # The wheel tags of that environment are unknown, and the files are already here.
+    inspector = _Inspector(client, False, None, False, settings)
+
+    def inspect(entry) -> tuple[str, dict, list[str]]:
+        item, examination = entry
+        label = f"{item.name}=={item.version}" if item.version else item.name
+        findings = item.findings + examination.findings
+        problems: list[str] = []
+        details = {"name": item.name, "version": item.version or None}
+        if client is not None and item.version and item.public:
+            target = Target(item.name, f"=={item.version}", locked=True)
+            looked_up, problems = inspector.run(label, target)
+            if looked_up is not None:
+                kept = ("freshness", "provenance", "files")
+                details |= {k: looked_up[k] for k in kept if k in looked_up}
+                findings = as_findings(looked_up["findings"]) + findings
+        elif client is not None and item.version:
+            reason = "Installed from a URL or folder, so it was not looked up."
+            findings = [Finding("incomplete", reason), *findings]
+        name = canonicalize_name(item.name)
+        return label, inspector.report(name, findings, details), problems
+
+    with ThreadPoolExecutor(MAX_WORKERS) as pool:
+        results = list(pool.map(inspect, found))
+    warnings = [problem for _, _, problems in results for problem in problems]
+    reports = {label: report for label, report, _ in results}
+    mode = "offline" if args.offline else "environment"
+    return _finish(args, reports, warnings, mode=mode)
+
+
+def as_findings(items: list[dict]) -> list[Finding]:
+    """Findings again, from a report that is merged into another one."""
+    fields = Finding.__dataclass_fields__
+    kept = [i for i in items if i["check"] != "exception_expired"]
+    return [
+        Finding(
+            **{k: tuple(v) if k == "trace" else v for k, v in i.items() if k in fields}
+        )
+        for i in kept
+    ]
+
+
+def _approve(
+    parser, args: argparse.Namespace, settings: Settings, env: Environment | None
+) -> int:
+    from pipsentry import approve
+
+    if bool(args.package) == bool(args.requirement):
+        parser.error("approve needs requirements, or a file with -r")
+    if bool(args.reason) != bool(args.expires):
+        parser.error("--reason and --expires belong together")
+    if args.reason and not approve.valid_reason(args.reason):
+        parser.error("--reason must say why the findings are acceptable")
+    if args.expires and args.expires < settings.today:
+        parser.error("--expires lies in the past")
+    env = env or Environment.current()
+    warnings: list[str] = []
+    if args.requirement:
+        if not args.requirement.is_file():
+            parser.exit(EXIT_USAGE, "PipSentry: approve -r needs an existing file.\n")
+        result = extract(args.requirement)
+        warnings += result.warnings
+    else:
+        result = _requirements(args.package, warnings)
+    client = _client(args)
+    tree = expand(result, client, env, download=True)
+    warnings += tree.problems
+    reports, errors = inspect_packages(
+        named_targets(tree.targets), client, env=env, settings=settings
+    )
+    warnings += errors
+    for report in reports.values():
+        report["verdict"] = str(verdict(report))
+    never, review = approve.blocked(reports)
+    if warnings or never or not reports or (review and not args.reason):
+        render_terminal(reports, warnings, source_checked=not never)
+        names = ", ".join([*never, *review]) or "nothing to approve"
+        print(f"Not approved: {names}. Nothing was written.", file=sys.stderr)
+        return EXIT_FAILED
+    if review:
+        policy = args.policy or Path("pyproject.toml")
+        try:
+            rules = approve.undecided(reports, review)
+            approve.record(policy, rules, args.reason, args.expires)
+        except (PolicyError, OSError) as exc:
+            print(f"The policy file could not be updated: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        print(f"Recorded {len(rules)} exception(s) in {policy}.", file=sys.stderr)
+    text = approve.requirements(reports)
+    if args.output is None:
+        sys.stdout.write(text)
+        return EXIT_OK
+    try:
+        approve.write(args.output, text)
+    except OSError:
+        print("The output file could not be written.", file=sys.stderr)
+        return EXIT_USAGE
+    print(f"Approved {len(reports)} package(s) in {args.output}.", file=sys.stderr)
+    return EXIT_OK
 
 
 def deprecated_main(argv: Sequence[str] | None = None) -> int:
