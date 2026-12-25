@@ -106,7 +106,8 @@ def popular(args) -> None:
             "seconds": round(time.monotonic() - began, 2),
         }
 
-    names = part_of(ranked_names()[: args.count], args.part)
+    ranked = ranked_names()[args.skip : args.skip + args.count]
+    names = part_of(ranked, args.part)
     with ThreadPoolExecutor(8) as pool:
         save(args.out, "popular", list(pool.map(one, names)), start)
 
@@ -314,6 +315,7 @@ def main() -> int:
     commands = parser.add_subparsers(required=True)
     run = commands.add_parser("popular")
     run.add_argument("--count", type=int, default=500)
+    run.add_argument("--skip", type=int, default=0, help="start below this rank")
     run.set_defaults(run=popular)
     samples = commands.add_parser("malware")
     samples.add_argument("--samples", type=Path, required=True)

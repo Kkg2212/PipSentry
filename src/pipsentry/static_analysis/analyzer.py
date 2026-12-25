@@ -88,6 +88,7 @@ MAX_MEMBERS = 50000
 # A signal scores once however often it appears, so a few examples are enough
 # evidence; an archive of millions of hits must not exhaust memory.
 MAX_EXAMPLES = 100
+OMITTED = "more similar findings omitted."
 # Wheel folders that install into site-packages, like the top of the wheel.
 _SITE_SCHEMES = ("purelib", "platlib")
 
@@ -1133,7 +1134,7 @@ def _inspect_files(
     for (check, severity), count in kept.items():
         # No example left means that following the calls has rated all of them.
         if count > MAX_EXAMPLES and (check, severity) in shown:
-            note = f"{count - MAX_EXAMPLES} more similar findings omitted."
+            note = f"{count - MAX_EXAMPLES} {OMITTED}"
             findings.append(Finding(check, note, severity=severity))
     if not (sources or links or counts.get(INSTALL_HOOK) or counts.get("incomplete")):
         findings.append(
@@ -1239,6 +1240,26 @@ def unused_build(finding: Finding, installed: set[str] | None = None) -> Finding
     severity = "medium" if rated == "high" and starts else "low"
     reason = f"{finding.reason.rstrip('.')}. pip uses the wheel here instead."
     return replace(finding, severity=severity, reason=reason)
+
+
+def unused_files(findings: list[Finding], installed: set[str] | None) -> list[Finding]:
+    """``unused_build`` for a whole source archive, with its notes about omissions.
+
+    A note stands for findings that were cut. They came after the ones that are shown,
+    so it is only downgraded if not one of those still counts in full.
+    """
+    changed = [unused_build(f, installed) for f in findings]
+    full = {(f.check, f.severity) for f in changed if f.file}
+    for index, finding in enumerate(findings):
+        if (
+            finding.file is None
+            and finding.reason.endswith(OMITTED)
+            and (finding.check, finding.severity) not in full
+        ):
+            gap = finding.check in INCOMPLETE_SIGNALS
+            check = "skipped_source" if gap else finding.check
+            changed[index] = replace(finding, check=check, severity="low")
+    return changed
 
 
 def _declared_size(item: dict) -> int:
@@ -1366,7 +1387,7 @@ class StaticAnalysisCheck:
             coverage.facts.setdefault(kind, examination.facts)
             found = examination.findings
             if kind == "sdist" and usable:
-                found = [unused_build(f, installed) for f in found]
+                found = unused_files(found, installed)
             if kind == "wheel" and primary is None:
                 primary = item
             add(found)

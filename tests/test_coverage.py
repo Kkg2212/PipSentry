@@ -327,3 +327,18 @@ def test_the_source_archive_cannot_hide_what_the_wheel_does(pypi, capsys):
     assert report["verdict"] == "REVIEW"
     [hit] = [f for f in report["findings"] if f["check"] == "import_execution"]
     assert hit["severity"] == "medium" and ".whl/" in hit["file"]
+
+
+def test_the_omission_note_follows_the_files_it_stands_for():
+    from pipsentry.models import Finding
+    from pipsentry.static_analysis.analyzer import OMITTED, unused_files
+
+    note = Finding("unreadable_source", f"9 {OMITTED}")
+    away = Finding("unreadable_source", "R.", "demo-1/tests/bad.py")
+    here = Finding("unreadable_source", "R.", "demo-1/demo/a.py")
+
+    def checks(*findings):
+        return [f.check for f in unused_files([*findings, note], {"demo/a"})]
+
+    assert checks(away) == ["skipped_source", "skipped_source"]
+    assert checks(away, here)[1:] == ["unreadable_source", "unreadable_source"]
