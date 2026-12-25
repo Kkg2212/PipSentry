@@ -17,7 +17,7 @@ from pipsentry.http import FetchError, Transport
 TAIL = 64 * 1024
 MAX_DIRECTORY = 16 * 1024 * 1024
 WHOLE = 256 * 1024  # Below this, one full request is cheaper and can be verified.
-GAP = 32 * 1024  # Join ranges that are this close to each other.
+GAP = 256 * 1024  # Join ranges this close: a request costs more than the bytes.
 _END = b"PK\5\6"
 _END_64 = b"PK\6\7"
 

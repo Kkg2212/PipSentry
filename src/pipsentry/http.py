@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+import queue
 import random
 import threading
 import time
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -105,18 +106,27 @@ class Transport:
 
     def __init__(self, session: requests.Session | None = None):
         self._session = session
-        self._local = threading.local()
+        # Idle sessions. Reusing one avoids a TLS handshake for each short-lived thread.
+        self._idle: queue.LifoQueue[requests.Session] = queue.LifoQueue()
         self._hosts: dict[str, _Host] = {}
         self._lock = threading.Lock()
 
-    def _connection(self) -> requests.Session:
+    @contextmanager
+    def _connection(self) -> Iterator[requests.Session]:
+        """Lend a session to one thread at a time."""
         if self._session is not None:
-            return self._session
-        if not hasattr(self._local, "session"):
+            yield self._session
+            return
+        try:
+            session = self._idle.get_nowait()
+        except queue.Empty:
             import requests
 
-            self._local.session = requests.Session()
-        return self._local.session
+            session = requests.Session()
+        try:
+            yield session
+        finally:
+            self._idle.put(session)
 
     def _host(self, name: str) -> _Host:
         with self._lock:
@@ -187,7 +197,6 @@ class Transport:
         raise FetchError(f"{problem} after {ATTEMPTS} attempts")
 
     def _once(self, url, limit, seconds, headers, data, start) -> Reply:
-        session = self._connection()
         options = {
             "timeout": 30,
             "stream": True,
@@ -196,23 +205,24 @@ class Transport:
             "auth": _no_credentials,
         }
         started = _monotonic()
-        sender = (
-            session.get(url, **options)
-            if data is None
-            else session.post(url, data=data, **options)
-        )
-        with closing(sender) as response:
-            status = response.status_code
-            if status in RETRY_STATUS:
-                return Reply(status, b"", dict(response.headers))
-            body = bytearray()
-            write = body.extend if start is None or status != 200 else start()
-            total = 0
-            for chunk in response.iter_content(65536):
-                if _monotonic() - started > seconds:
-                    raise FetchError("Response time limit exceeded")
-                total += len(chunk)
-                if total > limit:
-                    raise FetchError("Response exceeds the size limit")
-                write(chunk)
-            return Reply(status, bytes(body), dict(response.headers))
+        with self._connection() as session:
+            sender = (
+                session.get(url, **options)
+                if data is None
+                else session.post(url, data=data, **options)
+            )
+            with closing(sender) as response:
+                status = response.status_code
+                if status in RETRY_STATUS:
+                    return Reply(status, b"", dict(response.headers))
+                body = bytearray()
+                write = body.extend if start is None or status != 200 else start()
+                total = 0
+                for chunk in response.iter_content(65536):
+                    if _monotonic() - started > seconds:
+                        raise FetchError("Response time limit exceeded")
+                    total += len(chunk)
+                    if total > limit:
+                        raise FetchError("Response exceeds the size limit")
+                    write(chunk)
+                return Reply(status, bytes(body), dict(response.headers))

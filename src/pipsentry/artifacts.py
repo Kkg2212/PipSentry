@@ -136,34 +136,40 @@ class WheelComparison:
             budget = MAX_UNIQUE
             for item in others[MAX_LISTINGS:]:
                 records.append(Artifact.of(item, "skipped", "Too many wheels to list."))
+            work = []
             for position, (item, listing) in enumerate(
                 zip(others[:MAX_LISTINGS], listings, strict=True)
             ):
                 if isinstance(listing, str):
-                    records.append(Artifact.of(item, "skipped", listing))
+                    work.append((item, [], position, listing))
                     continue
                 unique = [
                     m for m in listing if _worth_reading(m[0]) and _key(m) not in seen
                 ]
                 seen.update(map(_key, unique))
                 budget -= sum(m[1] for m in unique)
-                if unique and budget < 0:
-                    records.append(
-                        Artifact.of(item, "skipped", "Too much code differs to read.")
-                    )
-                    continue
+                over = "Too much code differs to read." if unique and budget < 0 else ""
+                work.append((item, unique, position, over))
+
+            def read(job) -> tuple[list[Finding], Artifact]:
+                item, unique, position, problem = job
                 try:
+                    if problem:
+                        raise FetchError(problem)
                     found = self._members(item, unique, folder / f"m{position}")
                 except (FetchError, OSError) as exc:
-                    records.append(Artifact.of(item, "skipped", str(exc)[:200]))
-                    continue
-                findings += found
+                    return [], Artifact.of(item, "skipped", str(exc)[:200])
                 note = f"Compared with {primary['filename']} by file list only."
                 if unique:
                     note = (
                         f"Compared by file list. {len(unique)} differing file(s) read."
                     )
-                records.append(Artifact.of(item, "listed", note))
+                return found, Artifact.of(item, "listed", note)
+
+            with ThreadPoolExecutor(8) as pool:
+                for found, record in pool.map(read, work):
+                    findings += found
+                    records.append(record)
         for record in records:
             if record.status == "skipped":
                 findings.append(
