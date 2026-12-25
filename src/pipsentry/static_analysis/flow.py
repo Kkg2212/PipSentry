@@ -251,6 +251,19 @@ class Partial:
     kwargs: dict[str, Value]
 
 
+_MODULE_DETAILS = frozenset(
+    {
+        "__dict__",
+        "__name__",
+        "__file__",
+        "__path__",
+        "__doc__",
+        "__version__",
+        "__all__",
+    }
+)
+
+
 @dataclass(eq=False, slots=True)
 class Unresolved:
     """A module or attribute picked by a name we could not work out."""
@@ -980,7 +993,13 @@ class Flow:
                 return Value(ref=Bound(found, owner))
             return found
         if isinstance(ref, Unresolved):
-            return Value(ref=ref) if ref.what == "module" else Value()
+            if ref.what != "module" or name in _MODULE_DETAILS:
+                return (
+                    Value(ref=Unresolved("attribute"))
+                    if name == "__dict__"
+                    else Value()
+                )
+            return Value(ref=ref)
         if isinstance(ref, Obj) and name in ("name", "path") and ref.path:
             return Value(sym=ref.path)
         if isinstance(ref, Func) and name in ("__globals__", "func_globals"):
@@ -1021,6 +1040,8 @@ class Flow:
         return Value(ref=ref, taints=self.taints(owner))
 
     def item(self, owner: Value, key: Value, frame: Frame, node) -> Value:
+        if isinstance(owner.ref, Unresolved):
+            return owner
         ref = owner.ref
         if isinstance(ref, str):
             name = text(key)

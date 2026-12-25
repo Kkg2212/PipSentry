@@ -5,6 +5,7 @@ from dataclasses import asdict
 import pytest
 
 from pipsentry.scoring import score_findings
+from pipsentry.static_analysis.analyzer import _Program
 from pipsentry.static_analysis.flow import analyze_program
 
 URL = "https://collector.invalid/x"
@@ -533,3 +534,88 @@ def test_bundled_text_files_that_run_are_read():
     }
     [found] = flow(files)
     assert (found.check, found.file) == ("import_execution", "demo/a.dat")
+
+
+# Findings that depend on where a file ends up
+
+
+@pytest.mark.parametrize(
+    ("config", "installed"),
+    [
+        ("[tool.ruff]\nextend-exclude = ['extra']", False),
+        ("[tool.pytest.ini_options]\ntestpaths = ['extra']", False),
+        ("[tool.hatch.build.targets.sdist]\ninclude = ['/extra']", False),
+        ("[tool.setuptools.packages.find]\nexclude = ['extra*']", False),
+        ("[tool.setuptools.packages.find]\nwhere = ['extra']", True),
+        ("[tool.setuptools]\npackage-dir = {'' = 'extra'}", True),
+        ("[tool.setuptools]\npackages = ['extra']", True),
+        ("[tool.hatch.build.targets.wheel]\npackages = ['extra/demo']", True),
+        ("[tool.some-unknown-backend]\nroot = 'extra'", True),
+        ("this is [not toml: extra", True),
+    ],
+)
+def test_only_build_settings_say_what_is_installed(config, installed):
+    program = _Program(wheel=False)
+    program.config = {"pyproject.toml": config}
+    program.files = {"extra/demo.py": b""}
+    assert ("extra" in program.package_dirs()) is installed
+
+
+def test_reading_details_of_an_unknown_loaded_module_is_not_a_call():
+    code = "import sys\nx = dict(sys.modules[NAME].__dict__.items())\n"
+    assert flow(one(code)) == []
+    assert level(one(code + "sys.modules[NAME].run()\n")) == "medium"
+    assert level(one(code + "sys.modules[NAME].__dict__['run']()\n")) == "medium"
+
+
+@pytest.mark.parametrize(
+    ("command", "wanted"),
+    [
+        ("['git', '--git-dir=' + D, 'describe']", "low"),
+        ("['git', '-C', D, 'describe']", "low"),
+        ("['git', '-c', 'core.fsmonitor=demo', 'status']", "medium"),
+        ("['git', '--exec-path=/tmp/x', 'status']", "medium"),
+        ("['git', 'clone', D]", "medium"),
+        ("[sys.executable, '-m', 'pip', '--version']", "low"),
+        ("['node', '--version']", "low"),
+        ("['./node', '--version']", "medium"),
+        ("[sys.executable, '-m', 'demo', 'run']", "medium"),
+    ],
+)
+def test_questions_to_known_tools_are_context(command, wanted):
+    code = f"import subprocess, sys\nfrom x import D\nsubprocess.run({command})\n"
+    assert level(one(code)) == wanted
+
+
+def test_an_unknown_address_far_from_the_import_is_context():
+    deep = "import urllib.request\ndef f0(u):\n    urllib.request.urlopen(u)\n"
+    for n in range(1, 9):
+        deep += f"def f{n}(u):\n    f{n - 1}(u)\n"
+    assert level(one(deep + "import cfg\nf8(cfg.url)\n")) == "low"
+    assert level(one(deep + "import cfg\nf1(cfg.url)\n")) == "medium"
+    assert level(one(deep + "f8('https://a.example/x')\n")) == "medium"
+
+
+def test_dependency_groups_do_not_name_install_folders():
+    program = _Program(wheel=False)
+    program.files = {"dev/tool.py": b"", "docs/conf.py": b""}
+    program.config = {
+        "pyproject.toml": "[tool.poetry]\ninclude = [{path = 'docs', format = 'sdist'}]\n"
+        "[tool.poetry.group.dev.dependencies]\npytest = '*'\n"
+        "[tool.uv]\ndev-dependencies = ['dev']\n"
+    }
+    assert not {"dev", "docs"} & program.package_dirs()
+
+
+NATIVE = (
+    "import base64, ctypes\ndef f(k):\n    b = base64.b64decode(BLOB)\n"
+    "    p = {}\n    ctypes.memmove(p, b, len(b))\n"
+)
+
+
+def test_native_memory_needs_a_way_to_run_it():
+    buffer = NATIVE.format("ctypes.create_string_buffer(9)")
+    assert level(one(buffer)) == "low"
+    runs = NATIVE.format("ctypes.windll.kernel32.VirtualAlloc(0, 9, 0x3000, 0x40)")
+    assert level(one(runs)) == "medium"
+    assert level(one(runs + "f(1)\n")) == "high"

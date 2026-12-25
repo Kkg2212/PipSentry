@@ -71,6 +71,11 @@ _NATIVE_MEMORY = words(
 )
 
 # Programs that only compile, or only report something about this machine.
+# Without one of these nearby, copied bytes are only data, such as a certificate.
+_RUNS_MEMORY = re.compile(
+    rb"VirtualAlloc|VirtualProtect|mprotect|PROT_EXEC|MAP_JIT|Create(?:Remote)?Thread|"
+    rb"QueueUserAPC|NtCreateThreadEx|HeapCreate|Enum\w+(?:Windows|Proc|A|W)\b|FUNCTYPE"
+)
 _BUILD_TOOLS = words(
     """
     gcc g++ cc c++ clang clang++ cl cpp ld ar ranlib lipo otool
@@ -170,7 +175,8 @@ class Rules:
     def level(self, automatic: str, module: str, deferred: str) -> str:
         if self.automatic:
             return automatic
-        if self.flow.context == "bundled":
+        far = self.flow.context == "module" and len(self.flow.stack) > MAX_DIRECT
+        if self.flow.context == "bundled" or far:
             return LOW if module else ""
         return module if self.flow.context == "module" else deferred
 
@@ -209,8 +215,17 @@ class Rules:
             key=lambda f: (order[f.severity], f.file or "", f.line or 0, f.check),
         )
 
-    def base(self, frame: Frame, node, what: str, severity: str = "") -> None:
-        """A process or network call with nothing else known against it."""
+    def base(
+        self, frame: Frame, node, what: str, severity: str = "", known: bool = True
+    ) -> None:
+        """A process or network call with nothing else known against it.
+
+        ``known`` is False if its target could not be worked out. Through many calls,
+        the path to it then usually depends on settings that are off.
+        """
+        far = len(self.flow.stack) > MAX_DIRECT and not known
+        if far and self.flow.context == "import":
+            severity = LOW
         if self.flow.context in _BASE:
             check, usual, _ = _BASE[self.flow.context]
             self.report(check, what, severity or usual, frame, node)
@@ -228,7 +243,9 @@ class Rules:
 
     # Sinks
 
-    def sensitive(self, taints: Taints, frame: Frame, node, where: str) -> bool:
+    def sensitive(
+        self, taints: Taints, frame: Frame, node, where: str, known: bool = True
+    ) -> bool:
         """Data about the user or machine that leaves it."""
         flows = (
             ("environment", ENV_TRANSFER, (HIGH, HIGH, HIGH)),
@@ -242,7 +259,8 @@ class Rules:
         for kind, check, levels in flows:
             severity = self.level(*levels)
             if kind in ("secret", "host") and not direct:
-                severity = min(severity, MEDIUM, key=_RANK.get)
+                limit = MEDIUM if known else LOW
+                severity = min(severity, limit, key=_RANK.get)
             if kind in taints and severity:
                 self.report(
                     check, f"{where} receives {_NAMES[kind]}", severity, frame, node
@@ -267,7 +285,11 @@ class Rules:
                 return Value()  # Looking up this computer's own name.
         if name.startswith("socket."):
             result.taints["socket"] = result.taints["downloaded"]
-        if not self.sensitive(taints, frame, node, "A network call"):
+        address = args[0] if args else kwargs.get("url", Value())
+        if name.endswith((".request", ".Request")) and len(args) > 1:
+            address = args[1]
+        known = bool(re.search(r"\w", HOLE.sub("", text(address))))
+        if not self.sensitive(taints, frame, node, "A network call", known):
             address = flow.taints(args[0]) if args else {}
             if "decoded" in address:
                 self.report(
@@ -285,7 +307,7 @@ class Rules:
                     frame,
                     node,
                 )
-        self.base(frame, node, "Network call runs")
+        self.base(frame, node, "Network call runs", known=known)
         return result
 
     def command(self, value: Value) -> tuple[str, list[str]]:
@@ -331,7 +353,11 @@ class Rules:
                 self.report(
                     DROPPED_EXEC if stored else check,
                     f"{verb} data is {'saved to disk and run' if stored else 'run as a command'}",
-                    self.level(HIGH, MEDIUM, MEDIUM if stored else LOW),
+                    self.level(
+                        HIGH,
+                        MEDIUM,
+                        MEDIUM if stored and kind == "downloaded" else LOW,
+                    ),
                     frame,
                     node,
                 )
@@ -356,7 +382,8 @@ class Rules:
         if ordinary and not chained:
             self.base(frame, node, "Build tool or system query runs", LOW)
         else:
-            self.base(frame, node, "Process starts")
+            known = bool(re.search(r"\w", HOLE.sub("", whole)))
+            self.base(frame, node, "Process starts", known=known)
         return outcome
 
     def stored(self, whole: str, argv: list[str]) -> Taints:
@@ -380,9 +407,15 @@ class Rules:
         program = argv[0].replace("\\", "/").rpartition("/")[2].lower()
         program = program.removesuffix(".exe").removesuffix(".cmd")
         if program == "git":
-            words = [a for a in argv[1:] if not a.startswith("-") or a == "--version"]
-            skip = 1 if "-C" in argv or "-c" in argv else 0
-            return bool(words[skip:]) and words[skip] in _GIT_QUERIES
+            rest = argv[1:]
+            while rest and rest[0].startswith(
+                ("-C", "--git-dir", "--work-tree", "--no-")
+            ):
+                rest = rest[1 if "=" in rest[0] or rest[0].startswith("--no-") else 2 :]
+            return bool(rest) and rest[0] in _GIT_QUERIES
+        if argv[1:] in (["--version"], ["-m", "pip", "--version"]):
+            # Asks an installed tool, which a file dropped beside the code is not.
+            return "/" not in argv[0] and "\\" not in argv[0]
         if program in _QUERIES:
             return True
         versioned = re.sub(r"-?[0-9.]+$", "", program)
@@ -488,6 +521,9 @@ class Rules:
 
     def native_call(self, name: str, values: list[Value], frame: Frame, node) -> None:
         if name.rpartition(".")[2] not in _NATIVE_MEMORY:
+            return
+        source = self.flow.files.get(self.flow.place(frame, node)[0], b"")
+        if not _RUNS_MEMORY.search(source):
             return
         taints = self.flow.all_taints(values)
         for kind, check in (("downloaded", REMOTE_EXEC), ("decoded", DECODED_EXEC)):

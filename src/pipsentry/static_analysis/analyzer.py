@@ -529,6 +529,82 @@ _DATA_SUFFIXES = (
 )
 
 
+# Tables of pyproject.toml that never change what a wheel holds. Others count.
+_OTHER_TOOLS = frozenset(
+    [
+        "ruff",
+        "black",
+        "isort",
+        "mypy",
+        "pyright",
+        "basedpyright",
+        "ty",
+        "pylint",
+        "flake8",
+        "pytest",
+        "coverage",
+        "tox",
+        "nox",
+        "codespell",
+        "typos",
+        "bandit",
+        "vulture",
+        "pydocstyle",
+        "interrogate",
+        "commitizen",
+        "towncrier",
+        "poe",
+        "taskipy",
+        "cibuildwheel",
+        "semantic_release",
+        "bumpversion",
+        "bumpver",
+        "pixi",
+        "djlint",
+        "sqlfluff",
+        "yapf",
+        "autopep8",
+        "docformatter",
+        "doc8",
+        "rstcheck",
+        "check-manifest",
+        "check-wheel-contents",
+    ]
+)
+
+
+def _install_settings(name: str, text: str) -> str:
+    """The values that could say what is installed. All the text if it won't parse."""
+    if not name.endswith(".toml"):
+        return re.sub(r"(?m)^exclude\b.*(?:\n[ \t]+.*)*", "", text)
+    try:
+        data = tomllib.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    found: list[str] = []
+
+    def walk(value: object, path: tuple[str, ...]) -> None:
+        if isinstance(value, dict) and value.get("format") == "sdist":
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                skipped = key.startswith(("exclude", "sdist", "omit")) or key in (
+                    *("group", "dependency-groups", "dependencies", "dev-dependencies"),
+                    *("extras", "envs", "sources", "constraint-dependencies"),
+                )
+                if not skipped and not (path == ("tool",) and key in _OTHER_TOOLS):
+                    found.append(key)
+                    walk(item, (*path, key))
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, path)
+        elif isinstance(value, str):
+            found.append(value)
+
+    walk({k: data[k] for k in ("tool", "build-system") if k in data}, ())
+    return "\n".join(found)
+
+
 class _Program:
     """The Python source of one archive, by the path it is installed at."""
 
@@ -538,7 +614,7 @@ class _Program:
         self.names: dict[str, str] = {}
         self.install: list[str] = []
         self.scripts: list[str] = []
-        self.config = ""  # The text of pyproject.toml and setup.cfg.
+        self.config: dict[str, str] = {}  # Build configuration, by file name.
         self.outside: set[str] = set()  # Filled by findings().
 
     def add(self, path: str, name: str, role: str, content: bytes) -> None:
@@ -563,7 +639,7 @@ class _Program:
         """Keep small text files, because code can pass one to exec."""
         relative = archive_relative(path)
         if relative == "setup.cfg" and not self.wheel:
-            self.config += read(MAX_SOURCE).decode("utf-8", "replace")
+            self.config[relative] = read(MAX_SOURCE).decode("utf-8", "replace")
         if (
             size > MAX_DATA
             or self.data > 4 * 1024 * 1024
@@ -583,7 +659,8 @@ class _Program:
             self.names[where] = name
 
     def package_dirs(self) -> set[str]:
-        """Folders that the build configuration names, in whatever setting."""
+        """Folders that the build configuration names in a setting about installing."""
+        config = "\n".join(_install_settings(*item) for item in self.config.items())
         found = set()
         for path in self.files:
             folder = posixpath.dirname(path)
@@ -593,7 +670,7 @@ class _Program:
         return {
             place
             for folder in found
-            if re.search(rf"(?<![\w./-]){re.escape(folder)}(?![\w-])", self.config)
+            if re.search(rf"(?<![\w./-]){re.escape(folder)}(?![\w-])", config)
             for place in (folder, posixpath.dirname(folder))
         }
 
@@ -903,7 +980,8 @@ def _inspect_files(
             members.checksum(path, content)
             if not wheel and _build_config(path):
                 facts.build_requires = _build_requires(content)
-                program.config += content.decode("utf-8", "replace")
+                relative = archive_relative(path)
+                program.config[relative] = content.decode("utf-8", "replace")
                 for finding in _build_findings(content, name):
                     keep(finding)
                 continue
@@ -1063,6 +1141,30 @@ def pick_archives(files: list[dict], env: Environment | None = None) -> list[dic
     return chosen
 
 
+def has_usable_wheel(files: list[dict], env: Environment | None) -> bool:
+    """True if pip installs one of these wheels in ``env`` rather than building."""
+    return env is not None and any(
+        f.get("packagetype") == "bdist_wheel"
+        and not f.get("yanked")
+        and isinstance(f.get("filename"), str)
+        and env.wheel_rank(f["filename"]) is not None
+        for f in files
+    )
+
+
+def unused_build(finding: Finding) -> Finding:
+    """Build code matters less where pip installs a wheel and never runs it.
+
+    It still runs with ``--no-binary`` or on another system, so it is not dropped:
+    a proven chain of behaviour stays worth a review.
+    """
+    if finding.context != "install":
+        return finding
+    severity = "medium" if finding.severity == "high" else "low"
+    reason = f"{finding.reason.rstrip('.')}. pip uses the wheel here instead."
+    return replace(finding, severity=severity, reason=reason)
+
+
 def _declared_size(item: dict) -> int:
     size = item.get("size")
     return size if isinstance(size, int) and size >= 0 else MAX_ARCHIVE + 1
@@ -1150,6 +1252,7 @@ class StaticAnalysisCheck:
             findings.extend(f for f in new if f not in findings)
 
         primary = None
+        usable = has_usable_wheel(files, self.env)
         for item in chosen:
             examination = self._inspect(item)
             problem = next(
@@ -1164,9 +1267,12 @@ class StaticAnalysisCheck:
             coverage.artifacts.append(Artifact.of(item, status, problem))
             kind = "sdist" if item.get("packagetype") == "sdist" else "wheel"
             coverage.facts.setdefault(kind, examination.facts)
+            found = examination.findings
+            if kind == "sdist" and usable:
+                found = [unused_build(f) for f in found]
             if kind == "wheel" and primary is None:
                 primary = item
-            add(examination.findings)
+            add(found)
         if others and primary is None:
             findings.append(
                 Finding(
