@@ -2,7 +2,7 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [semantic versioning](https://semver.org/).
 
-## 0.3.0 (unreleased)
+## [0.3.0] - 2026-12-26
 
 ### Changed in a way you may notice
 
@@ -127,4 +127,5 @@ First release.
 - Name resolution and findings are bounded, so a crafted file can't stall or flood the scanner.
 - Control characters and bidi overrides from PyPI are escaped in terminal output.
 
+[0.3.0]: https://github.com/Kkg2212/PipSentry/releases/tag/v0.3.0
 [0.1.0]: https://github.com/Kkg2212/PipSentry/releases/tag/v0.1.0
