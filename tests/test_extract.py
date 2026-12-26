@@ -265,7 +265,8 @@ def test_include_outside_boundary_is_not_read_or_echoed(tmp_path):
     secret.write_text("TOKEN=hunter2\n")
     project = tmp_path / "project"
     project.mkdir()
-    (project / "requirements.txt").write_text(f"-r {secret}\n")
+    # pip drops backslashes in options, so a Windows path needs forward slashes.
+    (project / "requirements.txt").write_text(f"-r {secret.as_posix()}\n")
     result = extract_requirements(project / "requirements.txt")
     assert "escapes" in result.warnings[0]
     assert "hunter2" not in " ".join(result.warnings)
