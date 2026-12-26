@@ -134,7 +134,22 @@ a name must stay private. Answers are cached in `~/.cache/pipsentry`.
 
 ## Measured results
 
-@@RESULTS@@
+Measured on 2026-12-25 and 26 on macOS arm64. Results in bold miss their target.
+
+| Measure | Target | Result |
+|---|---|---|
+| Held-out malware given REVIEW or BLOCK | at least 90% | **377 of 567 (66.5%), missed** |
+| Top 500 packages wrongly given BLOCK | 0 | 0 |
+| Top 500 packages wrongly given REVIEW | at most 3% | 13 (2.6%) |
+| Ranks 1001-1500 wrongly given BLOCK | 0 | **6 (1.2%), missed** |
+| Ranks 1001-1500 wrongly given REVIEW | at most 3% | **16 (3.2%), missed** |
+| 132-package lockfile, empty cache | under 3 minutes | 112 s |
+| The same with a full cache | under 20 s | 9 to 10 s |
+
+One in three malicious packages got through the code checks, so do not rely on a `PASS` alone. False alarms in
+the top 500 were fixed before the final run, so ranks 1001-1500 are the fairer guide. Findings from advisories,
+release age and publishers are not counted. The [benchmark](docs/BENCHMARK.md) lists every false alarm and every
+miss, with precision, recall, time and memory.
 
 Run it yourself with [`scripts/benchmark.py`](scripts/benchmark.py).
 

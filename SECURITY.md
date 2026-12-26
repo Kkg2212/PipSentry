@@ -22,7 +22,7 @@ ordinary issue, and report the package itself to [PyPI](https://pypi.org/securit
 ## What a result means
 
 `PASS` means that the required checks ran and found nothing. It does not prove that a package is
-safe. Provenance shows where a file was built, not that it is harmless. Compiled code is named but
+safe: about one in three malware samples passed the code checks. Provenance shows where a file was built, not that it is harmless. Compiled code is named but
 not analysed. The [threat model](docs/THREAT_MODEL.md) has the full list, and the
 [README](README.md#measured-results) has measured detection and false alarm rates.
 

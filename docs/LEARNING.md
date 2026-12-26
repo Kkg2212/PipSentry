@@ -57,5 +57,6 @@ Popular packages count as harmless, so each REVIEW or BLOCK by the detector is c
 alarm. The malware comes from
 [DataDog's dataset](https://github.com/DataDog/malicious-software-packages-dataset), whose labels were
 made by other people. Samples dated before 2025 were used to develop the detector. Samples from 2025 on
-were held out and measured once. That says how the detector does on known kinds of attack. It does not
+were held out and measured once. The results are in the
+[benchmark](BENCHMARK.md). That says how the detector does on known kinds of attack. It does not
 say how it does against someone who has read this code.

@@ -87,7 +87,7 @@ This file records decisions, evidence and open items. Newest evidence goes under
 - Probes: 31 of 31.
 - Development malware (400 samples from DataDog's dataset dated before 2025, picked by hash, 4 unreadable):
   296 BLOCK, 70 REVIEW, 30 PASS among 396 readable. These samples were used to find gaps, so this is
-  not a result. The held-out set (567 samples from 2025 on) has not been downloaded.
+  not a result. The held-out set (567 samples from 2025 on) was opened once, in Phase 5.
 - Development benign set (250 packages from popularity ranks 501-1000): no BLOCK, 2 to 3 REVIEW, 4 INCOMPLETE.
   The top 500 have not been scanned with the new detector and are kept for the final measurement.
 - Popular names refreshed from the 2026-12-01 snapshot. The leave-one-out typo rate went from 45 to 48 of
@@ -106,3 +106,42 @@ This file records decisions, evidence and open items. Newest evidence goes under
   or decoded address is not.
 - `setup.py` branches for other commands (`if "publish" in sys.argv`) are not followed.
 - Files that only Python 2 can parse are named but are not a gap, because Python 3 cannot run them.
+
+## Phase 4 evidence
+
+- Live on 2026-12-26: `check requests==2.32.3` lists both open advisories with their aliases and the fixed
+  versions. `env .venv` flags a 33-hour-old release and names the editable install as a gap. `approve` writes a
+  hashed file, which pip accepted in a dry run for Flask 3.0.3 and its 6 dependencies.
+- `compare requests 2.31.0 2.32.3` gave a bare PASS although 2.32.3 has two advisories. It only looks at what is
+  new. The terminal and HTML reports now say so.
+- Attestation checks need the optional `attestations` extra. The trust root is fetched once per run, which cut
+  one run from 55 s to 7 s.
+
+## Phase 5 evidence
+
+Commit `92b0897` is the measured detector. The only later change to `src` is the wording of `compare`. All
+figures, false alarms and misses are in [docs/BENCHMARK.md](docs/BENCHMARK.md).
+
+| Done when | Result |
+|---|---|
+| Probes and tests on three systems | macOS (3.11, 3.12, 3.14, 3.15) and Linux arm64 (3.11, 3.15): pass, 31 of 31 probes. **Windows: not run** |
+| Top 500: 0 BLOCK, at most 3% REVIEW | Met: 0 and 2.6%, after fixing alarms that a first run found (2.0% and 3.8%) |
+| Held-out malware: at least 90% | **Missed: 66.5%** (377 of 567) |
+| 100-package lockfile: 3 minutes cold, 20 s warm | Met: 112 s and 9 to 10 s for 132 packages |
+| No PASS with missing required coverage | Met: 0 of 1,000 popular packages |
+
+- Ranks 1001-1500, never used for tuning: 6 BLOCK (1.2%) and 16 REVIEW (3.2%). Both would miss the target.
+- Variants written before the detector saw them: 10 were missed on the first run. All are covered now, so
+  they no longer say anything about unseen code.
+- The built wheel and source archive install and run on macOS (3.11, 3.15) and Linux arm64 (3.15).
+
+## Open items, most important first
+
+1. Malware recall. The held-out set has now been seen, so tuning on it means a new set is needed to measure the
+   result. Samples published after commit `c8768edd` of the dataset would do. The development samples still
+   have misses to work on first.
+2. `release.yml` runs the benchmark with `--check`, so it stops every release until recall reaches 90%. That is
+   what the brief asks for. The target was not changed.
+3. Six false BLOCKs in ranks 1001-1500, such as pyinstaller and supervisor.
+4. Windows, x86-64 Linux and the GitHub workflows themselves have not run. They need a push.
+5. Very large packages (torch, pyspark, kubernetes) are INCOMPLETE because of the size limits.

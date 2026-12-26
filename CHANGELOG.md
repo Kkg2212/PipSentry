@@ -21,7 +21,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 ### Added
 
 - `pipsentry compare`: new behaviour, startup files, commands, dependencies, compiled files and publishers
-  between two releases. The pull request gate runs it for every upgrade.
+  between two releases. The pull request gate runs it for every upgrade. Its report says that it does not look
+  at advisories, release age or behaviour that was already there.
 - `pipsentry env`: inspect an installed environment, including changed files and files of no package.
 - `pipsentry approve` and `[tool.pipsentry]` exceptions with a reason, an expiry and file hashes.
 - A release cooldown, PyPI project status, provenance and publisher changes, and OSV advisories.
@@ -31,6 +32,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `.start` files, installed scripts, commands that shadow common tools, bytecode without source, shell,
   JavaScript and PowerShell files, and lookalike names among build requirements.
 - Retries with backoff and `Retry-After`, and a digest and lifetime for each cache entry.
+- [Measured results](docs/BENCHMARK.md) with every false alarm and miss. Malware detection is 66.5%, below the
+  90% target.
 - `scripts/benchmark.py`, `scripts/refresh_data.py`, fuzz tests and unseen attack variants.
 
 ### Fixed

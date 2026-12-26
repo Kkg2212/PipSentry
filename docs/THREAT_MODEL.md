@@ -39,6 +39,8 @@ attacker who also rewrites `RECORD` is only caught by behaviour.
 
 ## Out of reach
 
+The code checks missed 190 of 567 held-out malware samples (33.5%). The [benchmark](BENCHMARK.md) names them.
+
 - **Compiled code.** It is named and never analysed. A harmful extension module can get PASS.
 - **Behaviour chosen at run time** by a server, a date or a target machine, unless the code that
   fetches or decides it is itself suspicious.
