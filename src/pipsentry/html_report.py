@@ -8,7 +8,7 @@ from html import escape
 from pathlib import Path
 
 from pipsentry import __version__
-from pipsentry.report import safe_terminal
+from pipsentry.report import COMPARE_SCOPE, safe_terminal
 from pipsentry.scoring import INCOMPLETE_SIGNALS, PARTIAL_SIGNALS
 
 _SCRIPT = """const search = document.querySelector('#search');
@@ -118,6 +118,8 @@ def _view(report: dict) -> dict:
     note = (
         "A PASS means that no check found a reason to stop. It is not proof of safety."
     )
+    if report["mode"] == "compare":
+        note = f"{COMPARE_SCOPE} {note}"
     if report["warnings"]:
         note = "Problems: " + " ".join(report["warnings"]) + " " + note
     return {

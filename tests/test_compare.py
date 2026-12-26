@@ -102,3 +102,17 @@ def test_unknown_releases_fail(pypi, capsys, arguments):
     pypi({"demo": {"1.0": make_wheel("demo", "1.0", BASE)}})
     assert main(["compare", *arguments]) == 1
     assert "Warning" in capsys.readouterr().err
+
+
+def test_a_pass_says_what_was_not_looked_at(pypi, capsys, tmp_path):
+    """A release with an advisory can still be unchanged, so PASS needs its scope."""
+    files = {v: make_wheel("demo", v, BASE) for v in ("1.0", "1.1")}
+    pypi({"demo": files})
+    page = tmp_path / "report.html"
+    assert main(["compare", "demo", "1.0", "1.1", "--html", str(page)]) == 0
+    assert "Only what is new since the old version" in page.read_text(encoding="utf-8")
+    assert main(["compare", "demo", "1.0", "1.1"]) == 0
+    shown = capsys.readouterr().out
+    assert "Only what is new since the old version" in shown
+    assert "Nothing new since 1.0" in shown
+    assert 'Use "pipsentry check" for advisories' in shown

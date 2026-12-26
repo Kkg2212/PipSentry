@@ -123,6 +123,10 @@ def render_audit(report: dict, *, details: bool = False) -> None:
 
 
 TERMINAL_EXAMPLES = 3
+COMPARE_SCOPE = (
+    "Only what is new since the old version. "
+    'Use "pipsentry check" for advisories, release age and existing behaviour.'
+)
 
 
 def render_terminal(
@@ -138,6 +142,8 @@ def render_terminal(
         print("Offline name checks only. Registry and source were not checked.")
     elif mode == "archive":
         print("Local archive only. Registry and advisories were not checked.")
+    elif mode == "compare":
+        print(COMPARE_SCOPE)
     elif mode == "metadata" or (reports and not source_checked):
         print(
             "Source code was not checked (--no-download)."
@@ -165,6 +171,8 @@ def render_terminal(
             _print(f"  SHA-256  {report['sha256']}")
         if report.get("freshness", {}).get("metadata"):
             _print(f"  Registry data from {report['freshness']['metadata']}")
+        if mode == "compare" and not report["findings"]:
+            _print(f"  Nothing new since {report['from']}")
         shown: dict[str, int] = {}
         for item in report["findings"]:
             check = item["check"]
