@@ -3,7 +3,7 @@
 import hashlib
 import runpy
 import subprocess
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -87,6 +87,8 @@ def test_a_broken_base_policy_fails(gate):
 
 
 def test_a_new_release_waits_for_the_cooldown(gate):
-    gate.pypi.uploaded["1.0"] = date.today().isoformat() + "T00:00:00Z"
+    # An hour ago in UTC. Midnight of the local date lies ahead of UTC east of it.
+    an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
+    gate.pypi.uploaded["1.0"] = an_hour_ago.strftime("%Y-%m-%dT%H:%M:%SZ")
     code, output = gate({"requirements_txt": ""}, OLD)
     assert code == 1 and "[recent_release]" in output

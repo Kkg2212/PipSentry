@@ -39,9 +39,13 @@ attacker who also rewrites `RECORD` is only caught by behaviour.
 
 ## Out of reach
 
-The code checks missed 190 of 567 held-out malware samples (33.5%). The [benchmark](BENCHMARK.md) names them.
+The code checks missed 31 of the 132 held-out malware samples that were never used for tuning (23.5%), and 125
+of all 567 (22.0%).
 
-- **Compiled code.** It is named and never analysed. A harmful extension module can get PASS.
+- **Compiled code.** It is named and never analysed. A harmful extension module can get PASS. A program saved
+  under a `.py` name is caught.
+- **Model files over 32 MiB**, and model files over 256 MiB in all, are not read for pickles. The second is
+  named as a gap.
 - **Behaviour chosen at run time** by a server, a date or a target machine, unless the code that
   fetches or decides it is itself suspicious.
 - **Harmful code that waits to be called.** It is reported at a lower level, because the same calls are

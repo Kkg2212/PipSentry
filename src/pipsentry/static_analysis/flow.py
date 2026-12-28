@@ -169,6 +169,14 @@ _UNPICKLE = frozenset(
 _BUILTIN_NAMES = frozenset(dir(__import__("builtins")))
 
 
+def _environ(value: Value | None) -> bool:
+    return value is not None and any(o.ref == "os.environ" for o in each(value))
+
+
+def _false(value: Value | None) -> bool:
+    return value is not None and value.known and value.const is False
+
+
 @dataclass(eq=False, slots=True)
 class Module:
     name: str
@@ -907,11 +915,14 @@ class Flow:
     def s_Try(self, node, frame):
         self.block(node.body, frame)
         # A handler may run after any part of the body, so it adds to what is known.
+        # The body may also finish without one: the else block, empty or not, keeps
+        # what it assigned. A fallback such as ``except: name = "none"`` is one more
+        # possible value, never the only one.
         rest = [node.orelse, *(handler.body for handler in node.handlers)]
         for handler in node.handlers:
             if handler.name:
                 self.store(handler.name, Value(), frame)
-        self.branches([body for body in rest if body] or [[]], frame)
+        self.branches(rest, frame)
         self.block(node.finalbody, frame)
 
     s_TryStar = s_Try
@@ -1648,6 +1659,8 @@ class Flow:
             return self.decoded(name, args, frame, node)
         if name in _UNPICKLE and args:
             self.rules.unpickles(self.taints(args[0]), frame, node)
+        if name == "torch.load" and _false(kwargs.get("weights_only")):
+            self.rules.unsafe_model(frame, node)
         if name in DECODERS or (name.startswith("base64.") and name.endswith("decode")):
             return self.decoded(name, args, frame, node)
         if name in _HOST:
@@ -1709,6 +1722,9 @@ class Flow:
             and text(args[-1]).lower().replace("-", "") in plain
         ):
             del taints["decoded"]
+        if args and args[0].known and "decoded" in taints:
+            # The encoded text is in the package itself, rather than read at run time.
+            taints["concealed"] = taints["decoded"]
         if args and all(a.known for a in args):
             try:
                 return Value(decode(name, [a.const for a in args]), taints=taints)
@@ -1740,6 +1756,13 @@ class Flow:
                     return self.external(full, args, kwargs, frame, node)
         if name == "join" and args:
             return self.join_text(receiver, args[0])
+        mapping = args[0] if name == "format_map" and args else kwargs.get("**")
+        if name in ("format", "format_map") and _environ(mapping):
+            # A template takes only the variables it names: one setting each, not the
+            # whole environment.
+            taints = self.all_taints([receiver, *args[1:]])
+            taints["secret"] = self.origin(frame, node)
+            return Value(sym=hole(f"{text(receiver)[:60]}.{name}()"), taints=taints)
         if name == "format" and text(receiver):
             named = {k: text(v) for k, v in kwargs.items()}
             taints = self.all_taints([receiver, *args, *kwargs.values()])
@@ -1749,7 +1772,7 @@ class Flow:
             return Value(whole, taints=taints)
         if name == "translate" and receiver.known and args:
             taints = {**self.all_taints(args), **receiver.taints}
-            taints["decoded"] = self.origin(frame, node)
+            taints["decoded"] = taints["concealed"] = self.origin(frame, node)
             return _translate(receiver.const, args[0], taints)
         if name in SPLITTERS and receiver.known and all(a.known for a in args):
             try:
@@ -1760,7 +1783,7 @@ class Flow:
         if receiver.known and all(a.known for a in args) and not kwargs:
             taints = {**self.all_taints(args), **receiver.taints}
             if name == "decode" and args and "64" in str(args[0].const) + "hex":
-                taints["decoded"] = self.origin(frame, node)
+                taints["decoded"] = taints["concealed"] = self.origin(frame, node)
             try:
                 return Value(
                     method(receiver.const, name, [a.const for a in args]), taints=taints
@@ -1813,7 +1836,7 @@ class Flow:
         """``separator.join(value)``."""
         taints = {**self.taints(value), **separator.taints}
         if "scrambled" in taints:
-            taints["decoded"] = taints["scrambled"]
+            taints["decoded"] = taints["concealed"] = taints["scrambled"]
         items = self.items(value)
         if items is None or not separator.known:
             return Value(sym=text(self.element(value)), taints=taints)
@@ -1825,7 +1848,7 @@ class Flow:
                 # Nobody writes text letter by letter, except to hide it.
                 taints.setdefault("scrambled", "")
                 if "scrambled" in taints and not value.known:
-                    taints["decoded"] = taints["scrambled"]
+                    taints["decoded"] = taints["concealed"] = taints["scrambled"]
             size = sum(len(i.const) + len(glue) for i in items)
             if size <= 1024 * 1024:
                 return Value(glue.join(i.const for i in items), taints=taints)
@@ -1943,9 +1966,18 @@ class Flow:
     # Code in strings and files
 
     def execute(
-        self, code: Value, frame: Frame, node, *, expression: bool = False
+        self,
+        code: Value,
+        frame: Frame,
+        node,
+        *,
+        expression: bool = False,
+        function: bool = False,
     ) -> Value:
-        """``exec`` or ``eval``. Known code is followed, anything else is reported."""
+        """``exec`` or ``eval``. Known code is followed, anything else is reported.
+
+        ``function`` says the code becomes a function object that runs when called.
+        """
         results = []
         for option in each(code):
             taints = {**self.taints(option), **code.taints}
@@ -1953,7 +1985,12 @@ class Flow:
             # In fixed code around a gap, the gap is a name or a value.
             template = not option.known and source is not None
             hidden = self.rules.executes(
-                taints, frame, node, template=template, known=option.known
+                taints,
+                frame,
+                node,
+                template=template,
+                known=option.known,
+                function=function,
             )
             if isinstance(source, bytes):
                 source = source.decode("utf-8", "replace")
@@ -2446,7 +2483,9 @@ def _h_scalar(flow, name, args, kwargs, frame, node):
     if name in ("bytes", "bytearray") and args:
         items = flow.items(args[0]) if isinstance(args[0].ref, Seq) else None
         if "scrambled" in taints or (items and len(items) > 1):
-            taints["decoded"] = flow.origin(frame, node)
+            # Bytes worked out from numbers, such as a key and XOR. A command line
+            # is never written that way, except to hide it.
+            taints["decoded"] = taints["concealed"] = flow.origin(frame, node)
         if items is not None:
             try:
                 return Value(bytes(i.const for i in items), taints=taints)
@@ -2722,6 +2761,9 @@ _HANDLERS: dict[str, Callable] = {
     "functools.reduce": _h_reduce,
     "collections.deque": _h_list,
     "next": _h_next,
+    # One of the items: malware spreads its reports over a few servers.
+    "random.choice": _h_next,
+    "secrets.choice": _h_next,
     "filter": None,
     "range": _h_range,
     "zip": _h_zip,
@@ -2875,7 +2917,7 @@ def _run_code_object(flow, args, frame, node):
     """FunctionType(code, …) turns a code object into something callable."""
     code = args[0] if args else Value()
     if "decoded" in flow.taints(code) or "downloaded" in flow.taints(code):
-        flow.execute(code, frame, node)
+        flow.execute(code, frame, node, function=True)
     return Value(taints=flow.taints(code))
 
 

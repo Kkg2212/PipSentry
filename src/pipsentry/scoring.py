@@ -55,6 +55,10 @@ SIGNALS = {
     "dropped_execution": Signal(HIGH, HIGH, 85),
     "decoded_execution": Signal(HIGH, HIGH, 80),
     "persistence": Signal(HIGH, HIGH, 80),
+    # A pickle in the package runs a command or code when it is loaded.
+    "unsafe_pickle": Signal(HIGH, HIGH, 80),
+    # A program named like Python source, which only ctypes can load.
+    "disguised_native": Signal(HIGH, HIGH, 80),
     "exfil_endpoint": Signal(MEDIUM, HIGH, 55),
     "hidden_endpoint": Signal(MEDIUM, MEDIUM, 55),
     "host_transfer": Signal(HIGH, MEDIUM, 75),
@@ -65,6 +69,8 @@ SIGNALS = {
     "import_execution": Signal(MEDIUM, MEDIUM, 40),
     "install_hook": Signal(MEDIUM, MEDIUM, 40),
     "dynamic_target": Signal(MEDIUM, MEDIUM, 40),
+    # PyArmor decrypts and runs code that nobody can read before installing it.
+    "encrypted_code": Signal(MEDIUM, MEDIUM, 45),
     # Compared with another release
     "new_capability": Signal(MEDIUM, MEDIUM, 45),
     "new_startup_file": Signal(MEDIUM, HIGH, 45),

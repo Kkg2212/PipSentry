@@ -4,10 +4,12 @@
       The most downloaded projects, inspected like "pipsentry check" does. They are
       taken to be harmless, so every REVIEW or BLOCK by the detector is a false alarm.
   benchmark.py malware --samples DIR --list FILE --out malware.json [--part 1/4]
+                       [--split all|tuning|untouched]
       Labelled malware: zip files with the password "infected", as in DataDog's
       malicious-software-packages-dataset. FILE names one sample per line. Samples
       are only read as bytes. The command refuses to start if it can reach the
-      internet: use "unshare -rn" on Linux or "sandbox-exec" on macOS.
+      internet: use "unshare -rn" on Linux or "sandbox-exec" on macOS. --split
+      untouched reads only the projects that were never used for tuning.
   benchmark.py report popular*.json malware*.json [--check]
       Prints the figures and every miss as Markdown. With --check, fails if a target
       is missed.
@@ -16,6 +18,7 @@ Malware samples and results that name files in them must never be committed.
 """
 
 import argparse
+import hashlib
 import io
 import json
 import re
@@ -137,15 +140,31 @@ def unpacked(sample: Path) -> list[tuple[str, bytes]]:
     ]
 
 
+def _upstream(name: str) -> bool:
+    return "/sources/" in f"/{name}"
+
+
 def rebuilt(files: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
-    """The release files in a sample, or its unpacked project packed again."""
-    ready = [
-        (name.rpartition("/")[2], content)
-        for name, content in files
-        if name.endswith((".tar.gz", ".whl", ".zip"))
-    ]
-    if ready:
-        return ready
+    """The release files in a sample, or its unpacked project packed again.
+
+    Some samples also hold a project folder under ``sources/``: the upstream
+    repository of a compromised project, or the source the attacker published. Both
+    are read, as ``pipsentry check`` reads a wheel and the source archive beside it.
+    Before, its pyproject.toml was taken for the top of the whole sample and the code
+    that was published was never read.
+    """
+    rest = [(name, content) for name, content in files if not _upstream(name)]
+    upstream = [(name, content) for name, content in files if _upstream(name)]
+    published = any(
+        name.endswith((".py", ".tar.gz", ".whl", ".zip")) or ".dist-info/" in name
+        for name, _ in rest
+    )
+    if not (published and upstream):
+        return _packed(files, "sample")
+    return _packed(rest, "sample") + _packed(upstream, "sources")
+
+
+def _packed(files: list[tuple[str, bytes]], stem: str) -> list[tuple[str, bytes]]:
     markers = ("setup.py", "PKG-INFO", "pyproject.toml")
     tops = [
         name.rpartition("/")[0]
@@ -153,14 +172,26 @@ def rebuilt(files: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
         if name.rpartition("/")[2] in markers and "egg-info" not in name
     ]
     top = min(tops, key=lambda path: path.count("/"), default=None)
+    ready = [
+        (name, content)
+        for name, content in files
+        if name.endswith((".tar.gz", ".whl", ".zip"))
+    ]
+    # Archives inside an unpacked project, such as its dist/ folder, are only files
+    # of that project. The release is the project around them.
+    depth = min((name.count("/") for name, _ in ready), default=0)
+    if ready and (top is None or top.count("/") >= depth):
+        return [(name.rpartition("/")[2], content) for name, content in ready]
     buffer = io.BytesIO()
     info = next((name for name, _ in files if ".dist-info/" in name), None)
-    if top is None and info:
-        base = info.partition(".dist-info/")[0].rpartition("/")[0]
+    base = info.partition(".dist-info/")[0].rpartition("/")[0] if info else ""
+    # A module can be called setup.py too (lightning/pytorch/trainer/setup.py). Below
+    # the folder that holds .dist-info, it is part of the wheel.
+    if info and (top is None or top.count("/") > base.count("/")):
         with zipfile.ZipFile(buffer, "w") as archive:
             for name, content in files:
                 archive.writestr(name.removeprefix(f"{base}/"), content)
-        return [("sample-1-py3-none-any.whl", buffer.getvalue())]
+        return [(f"{stem}-1-py3-none-any.whl", buffer.getvalue())]
     if top is None:
         first = files[0][0].partition("/")[0]
         top = first if re.match(r"20\d\d-", first) else ""
@@ -168,10 +199,35 @@ def rebuilt(files: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
         for name, content in files:
             if top and not name.startswith(f"{top}/"):
                 continue
-            member = tarfile.TarInfo("sample-1/" + name.removeprefix(f"{top}/"))
+            member = tarfile.TarInfo(f"{stem}-1/" + name.removeprefix(f"{top}/"))
             member.size = len(content)
             archive.addfile(member, io.BytesIO(content))
-    return [("sample-1.tar.gz", buffer.getvalue())]
+    return [(f"{stem}-1.tar.gz", buffer.getvalue())]
+
+
+def project(sample: str) -> str:
+    """samples/pypi/LABEL/PROJECT/...: the project a sample belongs to."""
+    parts = sample.split("/")
+    return parts[3] if len(parts) > 4 else sample
+
+
+def split(samples: list[str], which: str) -> list[str]:
+    """A fixed share of the held-out samples, chosen by a hash of the project.
+
+    On 2026-12-28 the detector was tuned on the projects whose SHA-256, as a number,
+    is 0, 1 or 2 modulo 4, after the first measurement of the whole set. Projects
+    at 3 were not read, so only they ("untouched") still measure unseen code.
+    Releases of one project stay together, so a campaign is never on both sides.
+    """
+    if which == "all":
+        return samples
+    untouched = which == "untouched"
+    return [
+        s
+        for s in samples
+        if (int(hashlib.sha256(project(s).encode()).hexdigest(), 16) % 4 == 3)
+        == untouched
+    ]
 
 
 def malware(args) -> None:
@@ -206,7 +262,7 @@ def malware(args) -> None:
             "seconds": round(time.monotonic() - began, 2),
         }
 
-    names = part_of(args.list.read_text().split(), args.part)
+    names = part_of(split(args.list.read_text().split(), args.split), args.part)
     with ThreadPoolExecutor(8) as pool:
         save(args.out, "malware", list(pool.map(one, names)), start)
 
@@ -320,6 +376,12 @@ def main() -> int:
     samples = commands.add_parser("malware")
     samples.add_argument("--samples", type=Path, required=True)
     samples.add_argument("--list", type=Path, required=True)
+    samples.add_argument(
+        "--split",
+        choices=["all", "tuning", "untouched"],
+        default="all",
+        help="read only the projects used for tuning, or only the others",
+    )
     samples.set_defaults(run=malware)
     for command in (run, samples):
         command.add_argument("--part", default="1/1", help="NUMBER/TOTAL")

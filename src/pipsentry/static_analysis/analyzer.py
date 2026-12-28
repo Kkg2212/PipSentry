@@ -53,7 +53,14 @@ from pipsentry.static_analysis.patterns import (
     archive_relative,
     normalized_path,
     script_findings,
+    support_file,
     with_snippet,
+)
+from pipsentry.static_analysis.pickles import (
+    MAX_PICKLE,
+    PICKLE_SUFFIXES,
+    looks_pickled,
+    pickle_findings,
 )
 from pipsentry.static_analysis.worker import examine_archive as inspect_archive
 
@@ -80,6 +87,7 @@ Reader = Callable[[], bytes]
 # to ~140 MiB and django has ~10,000 archive entries. Expanded data is streamed and
 # never written to disk, so these limits bound CPU time rather than disk usage.
 MAX_ARCHIVE = 64 * 1024 * 1024
+MAX_MODELS = 256 * 1024 * 1024
 MAX_SOURCE = 2 * 1024 * 1024
 # Bigger modules are only read far enough to prove they hold data and no code.
 MAX_LARGE = 32 * 1024 * 1024
@@ -336,11 +344,30 @@ SCRIPT_SUFFIXES = (
 _PYTHON_SCRIPT = re.compile(rb"#!.{0,200}python", re.IGNORECASE)
 
 
+class _Once:
+    """Serves later reads of one member from the first.
+
+    Tar members are read as a stream, so a second read fails. The first reader of a
+    member asks for the most: the pickle check reads whole files before the data
+    files are kept for the flow analysis.
+    """
+
+    def __init__(self, read: Reader):
+        self.read, self.data, self.limit = read, b"", -1
+        self.crc = getattr(read, "crc", None)
+
+    def __call__(self, limit: int = MAX_SOURCE + 1) -> bytes:
+        if self.limit < 0 or (len(self.data) >= self.limit and limit > self.limit):
+            self.data, self.limit = self.read(limit), limit
+        return self.data[:limit]
+
+
 class _Members:
     """Everything in an archive that is not a Python module or build file."""
 
     def __init__(self, facts: Facts, wheel: bool, guard):
         self.facts, self.wheel, self.guard = facts, wheel, guard
+        self.models = 0  # bytes of model and data files read for pickles
         self.bytecode: list[tuple[str, str]] = []
         self.paths: set[str] = set()
         self.project = ""
@@ -382,6 +409,35 @@ class _Members:
             self.facts.metadata = read_metadata(read(MAX_SOURCE), wheel=False)
         elif command or lowered.endswith(SCRIPT_SUFFIXES):
             yield from self._script(name, rest, size, read, command)
+        else:
+            yield from self.pickled(name, relative, size, read)
+
+    def pickled(self, name: str, relative: str, size: int, read: Reader):
+        """A model or data file whose pickle runs code when someone loads it.
+
+        Tar members are read as a stream, so each one is read once.
+        """
+        if size > MAX_PICKLE or not relative.lower().endswith(PICKLE_SUFFIXES):
+            return
+        if self.models > MAX_MODELS:
+            return
+        if self.models + size > MAX_MODELS:
+            # Small compressed files can expand to a lot. Unread ones may hold one.
+            self.models = MAX_MODELS + 1
+            yield Finding(
+                "incomplete",
+                f"Model and data files over {MAX_MODELS // 2**20} MiB in all were "
+                "not read for pickles",
+                name,
+            )
+            return
+        content = read(MAX_PICKLE + 1)
+        self.models += len(content)
+        if len(content) <= MAX_PICKLE and looks_pickled(content[:16], relative):
+            where = self._where(relative)
+            yield from self.guard(
+                name, partial(pickle_findings, content, name, where or relative)
+            )
 
     def _script(self, name, rest, size, read, command) -> Iterator[Finding]:
         if command:
@@ -474,6 +530,36 @@ class _Members:
                 "native_code",
                 f"{len(native)} native file(s) were not inspected: {shown[:600]}",
             )
+
+
+_MACHO = (
+    *(b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe"),
+    *(b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"),
+)
+
+
+def native_program(content: bytes) -> bool:
+    """An ELF, Mach-O or Windows program, from its header."""
+    if content.startswith(b"\x7fELF") or content[:4] in _MACHO:
+        return True
+    if not content.startswith(b"MZ") or len(content) < 0x40:
+        return False
+    offset = int.from_bytes(content[0x3C:0x40], "little")
+    return content[offset : offset + 4] == b"PE\0\0"
+
+
+def _disguised(content: bytes, name: str, path: str) -> Iterator[Finding]:
+    """A program saved under a Python file name, to be loaded with ctypes.
+
+    Python cannot run it, so the name only hides it from people and tools.
+    """
+    if native_program(content):
+        yield Finding(
+            "disguised_native",
+            "A native program is stored under a Python file name",
+            name,
+            severity="low" if support_file(path) else "high",
+        )
 
 
 def _shadow_finding(command: str, name: str) -> Finding:
@@ -979,6 +1065,7 @@ def _inspect_files(
             if not isinstance(read, _Link):
                 members.record(path, size, read)
             if not _selected(name, not wheel):
+                read = _Once(read)
                 for finding in members.other(name, path, size, read):
                     keep(finding)
                 program.add_data(path, name, size, read)
@@ -1005,6 +1092,11 @@ def _inspect_files(
                 continue
             role = _role(path, wheel, scripts)
             if role == DATA_ROLE:
+                # PyTorch saves models as .pth files inside packages.
+                for finding in members.pickled(
+                    name, archive_relative(path), size, read
+                ):
+                    keep(finding)
                 continue
             large = size > MAX_SOURCE
             content = b"" if large else read()
@@ -1016,6 +1108,8 @@ def _inspect_files(
                     if total > MAX_TOTAL:
                         raise _TooLarge()
                 sources += role != PTH_ROLE
+                for finding in _disguised(content, name, path):
+                    keep(finding)
                 for finding in guard(name, partial(_large_module, content, name)):
                     keep(finding)
                 continue
@@ -1023,6 +1117,8 @@ def _inspect_files(
             if total > MAX_TOTAL:
                 raise _TooLarge()
             members.checksum(path, content)
+            for finding in _disguised(content, name, path):
+                keep(finding)
             if not wheel and _build_config(path):
                 facts.build_requires = _build_requires(content)
                 relative = archive_relative(path)

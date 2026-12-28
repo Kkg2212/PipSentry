@@ -2,6 +2,48 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [semantic versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- Pickles in model and data files are read as opcodes, never loaded. One that calls `exec`, `os.system`,
+  `subprocess` and the like when it is loaded is `unsafe_pickle` and gives BLOCK. This covers `.pkl`, `.pt`,
+  `.bin`, `.ckpt`, `.joblib`, `.npy`, `.npz` and PyTorch models saved as `.pth` inside a package.
+  `torch.load(..., weights_only=False)` that runs on import gives REVIEW.
+- A native program saved under a Python file name, to be loaded with `ctypes`, is `disguised_native` and gives
+  BLOCK.
+- Modules encrypted with PyArmor are `encrypted_code` and give REVIEW, since their code cannot be read.
+- The user or host name sent to a server named only by a public IP address, or put in front of a domain in a
+  DNS lookup, gives REVIEW wherever the code runs. Tests and examples are only noted.
+- `random.choice` and `secrets.choice` are followed, so a list of collector addresses is seen.
+- `scripts/benchmark.py malware --split untouched` reads only the projects that were never used for tuning.
+
+### Changed in a way you may notice
+
+- A command line that the package keeps encoded or scrambled (base64, hex, XOR, character arithmetic) and runs
+  gives REVIEW in functions that wait for a call and in installed commands. Commands that only get encoded
+  input, and test data, are left alone.
+- A module that reports the user or host name as soon as it is imported on its own gives REVIEW, not LOW.
+- Downloaded code, or code decoded from data the package does not hold, gives REVIEW instead of BLOCK when it
+  runs in a function that waits for a call. Workers and REPLs such as ppft and browser-use do this. On import,
+  at install, or when the package kept the code encoded, it is still BLOCK. Bytecode made into a function, as
+  keras and dill deserialize functions, is LOW there.
+- The whole environment that reaches the network through more than six calls, in code that waits, is rated
+  like a secret: REVIEW for a known address, LOW otherwise. `str.format_map(os.environ)` counts as the settings
+  a template names, not the whole environment.
+
+### Fixed
+
+- A value read inside `try:` was lost when the `except:` branch assigned a fallback, so
+  `try: d = dict(os.environ) except: d = {}` hid the upload that followed.
+- `socket.gethostbyname(socket.gethostname() + ".collector.example")` was taken for looking up the computer's
+  own name.
+- Reading a member of a `.tar.gz` twice failed, so a small data file read by two checks lost its evidence.
+- A test of the pull request gate failed between midnight local time and midnight UTC east of UTC.
+- The benchmark read the wrong files of some samples: the upstream repository instead of the published
+  release, a project's own `dist/` archives instead of the project, and only the part of a wheel below a module
+  called `setup.py`. The earlier figure of 66.5% was measured with these errors.
+
 ## [0.3.0] - 2026-12-26
 
 ### Changed in a way you may notice
@@ -32,7 +74,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `.start` files, installed scripts, commands that shadow common tools, bytecode without source, shell,
   JavaScript and PowerShell files, and lookalike names among build requirements.
 - Retries with backoff and `Retry-After`, and a digest and lifetime for each cache entry.
-- [Measured results](docs/BENCHMARK.md) with every false alarm and miss. Malware detection is 66.5%, below the
+- Measured results with every false alarm and miss. Malware detection is 66.5%, below the
   90% target.
 - `scripts/benchmark.py`, `scripts/refresh_data.py`, fuzz tests and unseen attack variants.
 
@@ -127,5 +169,6 @@ First release.
 - Name resolution and findings are bounded, so a crafted file can't stall or flood the scanner.
 - Control characters and bidi overrides from PyPI are escaped in terminal output.
 
+[0.4.0]: https://github.com/Kkg2212/PipSentry/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Kkg2212/PipSentry/releases/tag/v0.3.0
 [0.1.0]: https://github.com/Kkg2212/PipSentry/releases/tag/v0.1.0

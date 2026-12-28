@@ -34,7 +34,9 @@ jobs:
     timeout-minutes: 45
     env:
       DATASET: https://github.com/DataDog/malicious-software-packages-dataset.git
-      # Samples from this date on were never used to develop the detector.
+      # Samples from this date on were held out of development. After the first
+      # measurement, three quarters of their projects were used to tune the
+      # detector, so only the rest ("untouched") is measured.
       COMMIT: c8768edd47d395b07d04abf00476b2850aabe661
       SINCE: '2025-01-01'
     steps:
@@ -55,7 +57,7 @@ jobs:
         run: |
           sudo unshare --net -- sudo -u "$USER" env PATH="$PATH" HOME="$HOME" \
             python scripts/benchmark.py malware --samples "$RUNNER_TEMP/dataset" \
-            --list "$RUNNER_TEMP/held-out.txt" --out malware.json
+            --list "$RUNNER_TEMP/held-out.txt" --split untouched --out malware.json
       - if: always()
         run: rm -rf "$RUNNER_TEMP/dataset"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

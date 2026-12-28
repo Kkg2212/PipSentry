@@ -35,6 +35,7 @@ REVERSE_SHELL = "reverse_shell"
 DYNAMIC_TARGET = "dynamic_target"
 HIDDEN_ENDPOINT = "hidden_endpoint"
 EXFIL_ENDPOINT = "exfil_endpoint"
+ENCRYPTED = "encrypted_code"
 
 # What a file does when the package is built, imported or Python starts.
 INSTALL_ROLE = "install"  # setup.py and other build hooks pip runs
@@ -416,6 +417,19 @@ def is_transfer(name: str) -> bool:
         return True
     owner, _, method = name.rpartition(".")
     return method in TRANSFER_METHODS and owner in CLIENTS
+
+
+def encrypted(node: ast.Call, name: str) -> bool:
+    """``__pyarmor__(__name__, __file__, b"...")``: PyArmor's runtime decrypts the
+    module's code from the bytes and runs it. Nothing else here is readable."""
+    if name.rpartition(".")[2] != "__pyarmor__" or len(node.args) < 3:
+        return False
+    blob = node.args[2]
+    return (
+        isinstance(blob, ast.Constant)
+        and isinstance(blob.value, bytes)
+        and len(blob.value) >= 32
+    )
 
 
 def is_process(name: str) -> bool:
@@ -888,6 +902,8 @@ def _source_findings(
                     )
             if name in EXEC_CALLS:
                 reasons.append((DYNAMIC_EXEC, "Dynamic code execution or compilation"))
+            if encrypted(node, name):
+                reasons.append((ENCRYPTED, "Module code is encrypted with PyArmor"))
             # getattr(os, "environ") is a call that returns os.environ.
             if name in ENV_CALLS or resolved(node) == "os.environ":
                 reasons.append((ENVIRONMENT, "Reads an environment variable"))

@@ -13,7 +13,7 @@ package gets one result.
 | `INCOMPLETE` | A required check could not run. The report names the file and the reason |
 
 `PASS` is not proof of safety. See [measured results](#measured-results) and
-[limits](docs/LEARNING.md#what-it-cannot-see).
+[limits](docs/THREAT_MODEL.md#out-of-reach).
 
 ## Install
 
@@ -134,22 +134,23 @@ a name must stay private. Answers are cached in `~/.cache/pipsentry`.
 
 ## Measured results
 
-Measured on 2026-12-25 and 26 on macOS arm64. Results in bold miss their target.
+Measured on 2026-12-28 and 29 on macOS arm64. Results in bold miss their target.
 
 | Measure | Target | Result |
 |---|---|---|
-| Held-out malware given REVIEW or BLOCK | at least 90% | **377 of 567 (66.5%), missed** |
+| Held-out malware given REVIEW or BLOCK, projects never read | at least 90% | **101 of 132 (76.5%), missed** |
+| All held-out malware, three quarters of it used for tuning | | 442 of 567 (78.0%) |
 | Top 500 packages wrongly given BLOCK | 0 | 0 |
 | Top 500 packages wrongly given REVIEW | at most 3% | 13 (2.6%) |
-| Ranks 1001-1500 wrongly given BLOCK | 0 | **6 (1.2%), missed** |
-| Ranks 1001-1500 wrongly given REVIEW | at most 3% | **16 (3.2%), missed** |
+| Ranks 1001-1500 wrongly given BLOCK | 0 | 0 |
+| Ranks 1001-1500 wrongly given REVIEW | at most 3% | **21 (4.2%), missed** |
 | 132-package lockfile, empty cache | under 3 minutes | 112 s |
 | The same with a full cache | under 20 s | 9 to 10 s |
 
-One in three malicious packages got through the code checks, so do not rely on a `PASS` alone. False alarms in
-the top 500 were fixed before the final run, so ranks 1001-1500 are the fairer guide. Findings from advisories,
-release age and publishers are not counted. The [benchmark](docs/BENCHMARK.md) lists every false alarm and every
-miss, with precision, recall, time and memory.
+About one in four malicious packages that were never used for tuning got through the code checks, so do not
+rely on a `PASS` alone. Most of those hold no code to judge: placeholders, compiled payloads, or a payload in a
+dependency. False alarms in the top 500 were fixed before the final run, so ranks 1001-1500 are the fairer
+guide. Findings from advisories, release age and publishers are not counted.
 
 Run it yourself with [`scripts/benchmark.py`](scripts/benchmark.py).
 
@@ -163,6 +164,5 @@ ruff check . && ruff format --check src tests scripts
 python scripts/evaluate.py
 ```
 
-[How it works](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODEL.md) ·
-[Limits](docs/LEARNING.md) · [Report format](docs/report.schema.json) ·
+[Threat model](docs/THREAT_MODEL.md) · [Report format](docs/report.schema.json) ·
 [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

@@ -33,7 +33,7 @@ _REMEDIATION: dict[str, str] = {
             *("reverse_shell", "environment_transfer", "credential_transfer"),
             *("remote_execution", "dropped_execution", "decoded_execution"),
             *("persistence", "startup_execution", "host_transfer", "exfil_endpoint"),
-            *("hidden_endpoint",),
+            *("hidden_endpoint", "unsafe_pickle", "disguised_native"),
         ),
         _READ_CHAIN,
     ),
@@ -51,6 +51,10 @@ _REMEDIATION: dict[str, str] = {
             *("oversized_data", "native_code", "linked_source", "no_python_code"),
         ),
         _GAP,
+    ),
+    "encrypted_code": (
+        "The code cannot be read, so it cannot be checked. Ask the publisher for the "
+        "source, or choose another package."
     ),
     "wheels_compared": "Use --all-wheels to read every wheel in full.",
     "unverified_provenance": "Install pipsentry[attestations] to verify signatures.",
